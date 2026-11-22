@@ -13,11 +13,11 @@
 #define HW_TEENSY_UART_BAUD  115200
 
 // Define pins for battery
-#define HW_BATT_I2C_PORT     0
-#define HW_BATT_I2C_SDA      5    // D4
-#define HW_BATT_I2C_SCL      6    // D5
+#define HW_BATT_I2C_PORT     (i2c_port_num_t) 0
+#define HW_BATT_I2C_SDA      (gpio_num_t) 5    // D4
+#define HW_BATT_I2C_SCL      (gpio_num_t) 6    // D5
 #define HW_BATT_I2C_HZ       100000 // Standard speed, 100kHz
 
 // Define pins for LED
 #define HW_BATT_LED          (gpio_num_t) 4    // D3
-#define HW_BATT_ALRT         9    // D10, active-low, open-drain
+#define HW_BATT_ALRT         (gpio_num_t) 9    // D10, active-low, open-drain

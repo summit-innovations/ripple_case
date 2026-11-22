@@ -9,3 +9,6 @@ esp_err_t led_set_level(gpio_num_t gpio_num, uint32_t level);
 
 // Read from pin
 uint32_t led_get_level(gpio_num_t gpio_num);
+
+// Deinitialize the GPIO pin
+// Returns the error message of that deallocation
