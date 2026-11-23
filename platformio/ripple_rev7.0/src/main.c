@@ -45,7 +45,7 @@ void print_config(void)
 }
 
 void init_tasks(void) {
-    ESP_LOGI(TAG, "BLE Task initialization: %s", esp_err_to_name(ble_init()));
+    ESP_LOGI(TAG, "BLE Task initialization: %s", esp_err_to_name(test_ble_init()));
 }
 
 int app_main(void) {
