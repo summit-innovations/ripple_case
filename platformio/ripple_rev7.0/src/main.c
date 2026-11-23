@@ -11,6 +11,7 @@
 #include "hw_pins.h"
 #include "test_ble.h"
 #include "ble.h"
+#include "uart.h"
 
 static const char *TAG = "main";
 
@@ -23,6 +24,10 @@ void configure_pins(void) {
     // ESP_LOGI(TAG, 
     //     "Battery pin config result: %s", 
     //     esp_err_to_name(led_init_pin(HW_BATT_ALRT, GPIO_MODE_INPUT, GPIO_PULLUP_ENABLE, GPIO_PULLDOWN_DISABLE, GPIO_INTR_ANYEDGE)));
+
+    ESP_LOGI(TAG, 
+        "nRF5340 UART config result: %s",
+        esp_err_to_name(uart_init(HW_NRF_UART_PORT, HW_NRF_UART_RX, HW_NRF_UART_TX, HW_NRF_UART_BAUD)));
 }
 
 void print_config(void)
