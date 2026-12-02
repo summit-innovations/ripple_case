@@ -1,0 +1,5 @@
+{
+    "nrf-connect.applications": [
+        "${workspaceFolder}\\ripple_rev7.1"
+    ]
+}
