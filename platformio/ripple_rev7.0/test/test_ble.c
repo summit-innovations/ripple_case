@@ -392,8 +392,6 @@ esp_err_t test_ble_init(void) {
     ble_svc_gap_device_name_set(BLE_DEVICE_NAME);
     nimble_port_freertos_init(nimble_host_task);
 
-    // Create task here using FreeRTOS
-    xTaskCreate(ble_sm, "BLE Task", BLE_TASK_STACK, NULL, BLE_TASK_PRIORITY, NULL);
     return ESP_OK;
 }
 
@@ -416,6 +414,10 @@ int ble_write(uint16_t tx_handle, uint16_t conn_handle, uint8_t* buffer, uint16_
     uint16_t conn = conn_handle;
     struct os_mbuf *om = ble_hs_mbuf_from_flat(buffer, buffer_len);
     return ble_gatts_notify_custom(conn, tx_handle, om);
+}
+
+bool ble_is_synced(void) {
+    return nimble_synced;
 }
 
 // State machine

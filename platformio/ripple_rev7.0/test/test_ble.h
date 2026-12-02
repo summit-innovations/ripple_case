@@ -1,5 +1,3 @@
-#include "freertos/FreeRTOS.h"
-#include "freertos/task.h"
 #include "esp_log.h"
 #include "esp_check.h"
 #include "nvs_flash.h"
@@ -28,8 +26,7 @@ bool ble_is_read(void);
 // Send messages
 int ble_write(uint16_t tx_handle, uint16_t conn_handle, uint8_t* buffer, uint16_t buffer_len);
 
-// State machine
-void ble_tick(void);
+bool ble_is_synced(void);
 
 // Advertise itself
 void ble_advertise(void);
