@@ -2,6 +2,8 @@
 server.cert
 __pycache__/
 *.pyc
+*/build*/
+build*/
 
 # LaTeX build artifacts
 *.aux
