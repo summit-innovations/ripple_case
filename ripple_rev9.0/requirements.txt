@@ -1,0 +1,8 @@
+numpy
+sounddevice
+scipy
+argparse
+pyserial
+bless
+bleak_winrt
+git+https://github.com/gwangyi/pysetupdi
