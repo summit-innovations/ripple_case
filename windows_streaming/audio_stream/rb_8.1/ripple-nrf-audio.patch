@@ -1,0 +1,95 @@
+diff --git a/src/bluetooth/bt_management/bt_mgmt.c b/src/bluetooth/bt_management/bt_mgmt.c
+index 5552b27..c1d9b1f 100644
+--- a/src/bluetooth/bt_management/bt_mgmt.c
++++ b/src/bluetooth/bt_management/bt_mgmt.c
+@@ -85,7 +85,8 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
+ 
+ 		bt_conn_unref(conn);
+ 
+-		if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
++		/* Ripple: the state machine reports the failure; no automatic rescan. */
++		if (IS_ENABLED(CONFIG_BT_CENTRAL) && !IS_ENABLED(RIPPLE_CONTROL)) {
+ 			ret = bt_mgmt_scan_start(0, 0, BT_MGMT_SCAN_TYPE_CONN, NULL,
+ 						 BRDCAST_ID_NOT_USED);
+ 			if (ret && ret != -EALREADY) {
+@@ -155,7 +156,8 @@ static void disconnected_cb(struct bt_conn *conn, uint8_t reason)
+ 	 * operation.
+ 	 */
+ 	k_mutex_lock(&mtx_duplicate_scan, K_FOREVER);
+-	if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
++	/* Ripple: the state machine decides when to scan again. */
++	if (IS_ENABLED(CONFIG_BT_CENTRAL) && !IS_ENABLED(RIPPLE_CONTROL)) {
+ 		ret = bt_mgmt_scan_start(0, 0, BT_MGMT_SCAN_TYPE_CONN, NULL, BRDCAST_ID_NOT_USED);
+ 		if (ret && ret != -EALREADY) {
+ 			LOG_ERR("Failed to restart scanning: %d", ret);
+diff --git a/src/modules/audio_i2s.c b/src/modules/audio_i2s.c
+index 47bb4cd..1fe577e 100644
+--- a/src/modules/audio_i2s.c
++++ b/src/modules/audio_i2s.c
+@@ -51,7 +51,10 @@ static nrfx_i2s_config_t cfg = {
+ 		.enable_bypass = false,
+ 	},
+ #if (CONFIG_AUDIO_BIT_DEPTH_16)
+-	.sample_width = NRF_I2S_SWIDTH_16BIT,
++	/* Ripple: 16-bit samples in 32-bit half-frames -> 64 SCK per frame
++	 * (3.072 MHz), as the INMP441 mics and the Teensy SAI require.
++	 */
++	.sample_width = NRF_I2S_SWIDTH_16BIT_IN32BIT,
+ #elif (CONFIG_AUDIO_BIT_DEPTH_32)
+ 	.sample_width = NRF_I2S_SWIDTH_32BIT,
+ #else
+diff --git a/unicast_client/CMakeLists.txt b/unicast_client/CMakeLists.txt
+index 88b8a36..84bfafa 100644
+--- a/unicast_client/CMakeLists.txt
++++ b/unicast_client/CMakeLists.txt
+@@ -5,3 +5,13 @@
+ #
+ 
+ target_sources(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/main.c)
++
++# Ripple: ESP32-controlled scanning and connection (unicast_client/ripple/)
++target_sources(app PRIVATE
++  ${CMAKE_CURRENT_SOURCE_DIR}/ripple/ripple_sm.c
++  ${CMAKE_CURRENT_SOURCE_DIR}/ripple/ripple_link.c
++  ${CMAKE_CURRENT_SOURCE_DIR}/ripple/ripple_scan.c
++)
++target_include_directories(app PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/ripple)
++# Applies to every app source, including bt_mgmt.c and main.c
++target_compile_definitions(app PRIVATE RIPPLE_CONTROL=1)
+diff --git a/unicast_client/main.c b/unicast_client/main.c
+index 6fdfd3b..a8be78b 100644
+--- a/unicast_client/main.c
++++ b/unicast_client/main.c
+@@ -15,6 +15,10 @@
+ #include "led.h"
+ #include "button_assignments.h"
+ #include "macros_common.h"
++
++#if defined(RIPPLE_CONTROL)
++#include "ripple_sm.h"
++#endif
+ #include "audio_system.h"
+ #include "button_handler.h"
+ #include "bt_le_audio_tx.h"
+@@ -740,12 +744,21 @@ int main(void)
+ 	/* Go through all existing bonds */
+ 	bt_foreach_bond(BT_ID_DEFAULT, fill_server_store_by_bonded, NULL);
+ 
++#if defined(RIPPLE_CONTROL)
++	/* Ripple: the ESP32-S3 decides when to scan and which device to connect to. */
++	ret = ripple_sm_init();
++	if (ret != 0) {
++		LOG_ERR("Failed to start Ripple control: %d", ret);
++		return ret;
++	}
++#else
+ 	ret = bt_mgmt_scan_start(0, 0, BT_MGMT_SCAN_TYPE_CONN, CONFIG_BT_DEVICE_NAME,
+ 				 BRDCAST_ID_NOT_USED);
+ 	if (ret != 0) {
+ 		LOG_ERR("Failed to start scanning");
+ 		return ret;
+ 	}
++#endif
+ 
+ 	return 0;
+ }

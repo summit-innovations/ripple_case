@@ -11,12 +11,22 @@ Takes over the ESP32's job (esp32-controller/src/app.c) on the laptop:
     python ripple_app.py --nrf-console       # type SCAN/CONNECT by hand (debugging)
     python ripple_app.py --test-ble          # can this laptop be a BLE peripheral?
     python ripple_app.py --list              # audio devices
+    python ripple_app.py --calibrate 20      # once per array: match the 7 mic levels
+    python ripple_app.py --levels            # live per-channel levels (wiring check)
+    python ripple_app.py --pattern           # print the beam pattern
 
 States (Mealy actions happen on the arrows, Moore actions in the second match):
 
     INIT ─▶ ADVERTISE ─▶ PHONE_CONNECTING ─▶ POLL_DEVICES ─▶ DEVICE_CONNECTING ─▶ STREAM
               ▲  phone lost from any later state: stop audio, disconnect aid  │
               └───────────────────────────────────────────────────────────────┘
+
+Earbud / hearing-aid pairs: each ear advertises with its own address. The phone gets one
+entry per name; the laptop remembers the other ear as its partner and sends both addresses
+in CONNECT, so the nRF connects both ears itself instead of relying on coordinated-set
+discovery (CSIP), which sometimes fails. Only fixed addresses (public or random static) are
+grouped; a device seen only under a changing private address (RPA) is shown at the end of
+the scan, alone, and the nRF falls back to CSIP for it. --show-both-ears lists every ear.
 """
 import argparse
 import asyncio
@@ -30,7 +40,7 @@ import ripple_ble_server as rbs
 from beam_stream import BeamStream, BeamStreamError
 
 TICK_S = 0.02                    # state machine period (the ESP32 used 20 ms too)
-CONNECT_TIMEOUT_S = 35.0         # nRF gives up at 30 s; this is the backstop
+CONNECT_TIMEOUT_S = 65.0         # nRF gives up at 60 s (both ears); this is the backstop
 PHONE_READY_WARN_S = 10.0        # warn if the phone subscribes only partly
 PHONE_LOST_DEBOUNCE_S = 1.5      # ignore brief subscription gaps (app re-subscribing)
 REQUIRED_SUBS = {"status", "devices", "result"}
@@ -51,14 +61,20 @@ def log(msg):
 
 
 class RippleApp:
-    def __init__(self, ble, nrf, beam, verbose=False):
+    def __init__(self, ble, nrf, beam, verbose=False, group_ears=True):
         self.ble = ble                    # RippleBleServer
         self.nrf = nrf                    # NrfLink
         self.beam = beam                  # BeamStream
         self.verbose = verbose
+        self.group_ears = group_ears      # one phone entry per earbud/hearing-aid pair
         self.state = AppStates.INIT
         self.status = rbs.Status()        # mirror of the nRF's STATE, as the phone sees it
         self.devices = deque(maxlen=DEVICE_FIFO_LEN)   # DEV lines waiting for the phone
+        self.shown_names = {}             # name -> address of the entry the phone shows
+        self.partners = {}                # shown address -> Device of the other ear
+        self.unnamed = {}                 # address -> Device found without a name (yet)
+        self.held_private = {}            # address -> named Device seen only under an RPA
+        self.known_names = {}             # address -> name, for the "connecting" Status
         self.scan_done_pending = False
         self.pending_cmd = None           # command that arrived before POLL_DEVICES
         self.connect_deadline = 0.0
@@ -135,7 +151,72 @@ class RippleApp:
 
     def clear_devices(self):
         self.devices.clear()
+        self.shown_names.clear()
+        self.partners.clear()
+        self.unnamed.clear()
+        self.held_private.clear()
         self.scan_done_pending = False
+
+    def send_device(self, d):
+        self.ble.send_device(d)
+        log(f"  found {nl.addr_from_bytes_lsb(d.addr)} {d.addr_type} "
+            f"rssi {d.rssi:4} {d.name}")
+
+    @staticmethod
+    def fixed_address(d) -> bool:
+        """Public, or random static (top two bits 11). RPAs (01) and non-resolvable
+        addresses (00) change over time, so they can't be remembered as a partner."""
+        return d.addr_type == 0 or (d.addr[5] & 0xC0) == 0xC0   # addr is LSB first
+
+    def forward_device(self, d):
+        """Send a found device to the phone, one entry per earbud/hearing-aid pair.
+
+        Both ears of a pair advertise the same name from different fixed addresses. The
+        first ear with a given name is shown; the second is remembered as its partner and
+        both go to the nRF on CONNECT. A device found without a name is held back until
+        its name arrives (the nRF re-reports it then) or the scan ends; so is a named
+        device seen only under a private address (shown at the end if no fixed address
+        with that name turned up).
+        """
+        if d.name:
+            self.known_names[d.addr] = d.name
+        if not self.group_ears:
+            self.send_device(d)
+            return
+        if not d.name:
+            if d.addr not in self.shown_names.values():
+                self.unnamed[d.addr] = d
+            return
+        self.unnamed.pop(d.addr, None)
+        if not self.fixed_address(d):
+            if self.shown_names.get(d.name) is None:
+                self.held_private[d.addr] = d
+            return
+        owner = self.shown_names.get(d.name)
+        if owner is None:
+            self.shown_names[d.name] = d.addr
+            self.send_device(d)
+        elif owner == d.addr:
+            self.send_device(d)                    # same entry again (RSSI update)
+        elif owner not in self.partners or self.partners[owner].addr == d.addr:
+            self.partners[owner] = d
+            log(f"  other ear {nl.addr_from_bytes_lsb(d.addr)} {d.name} "
+                f"(hidden; partner of {nl.addr_from_bytes_lsb(owner)})")
+        else:
+            log(f"  third device named {d.name} at {nl.addr_from_bytes_lsb(d.addr)}: ignored")
+
+    def flush_unnamed(self):
+        """Scan over: show what couldn't be grouped. Devices that never sent a name, and
+        named devices seen only under a private address whose name no fixed address had
+        (one entry per name, no partner: the nRF finds the other ear itself via CSIP)."""
+        for d in self.unnamed.values():
+            self.send_device(d)
+        self.unnamed.clear()
+        for d in self.held_private.values():
+            if d.name not in self.shown_names:
+                self.shown_names[d.name] = d.addr
+                self.send_device(d)
+        self.held_private.clear()
 
     def stop_stream(self):
         """nRF first (ends LE Audio), then the laptop audio. Same order as the ESP32."""
@@ -224,18 +305,22 @@ class RippleApp:
                 elif cmd is not None and cmd.opcode == rbs.OP_STOP_SCAN:
                     self.reply(cmd, self.nrf.scan_stop())
                 elif cmd is not None and cmd.opcode == rbs.OP_CONNECT:
-                    # Hearing device selected: nRF stops polling and connects
+                    # Hearing device selected: nRF stops polling and connects to it,
+                    # and to the other ear of a pair when the scan saw one
                     addr = nl.addr_from_bytes_lsb(cmd.addr)
-                    code = self.nrf.connect(addr, cmd.addr_type)
+                    mate = self.partners.get(cmd.addr) if self.group_ears else None
+                    partner = (nl.addr_from_bytes_lsb(mate.addr), mate.addr_type) if mate else None
+                    code = self.nrf.connect(addr, cmd.addr_type, partner)
                     self.reply(cmd, code)
                     if code == nl.OK:
                         # Mealy: show "connecting..." right away
-                        name = next((d.name for d in self.devices if d.addr == cmd.addr), None)
+                        name = self.known_names.get(cmd.addr)
                         self.set_status_local(nl.LS_CONNECTING, 0, cmd.addr, cmd.addr_type, name)
                         self.connect_deadline = now + CONNECT_TIMEOUT_S
                         self.saw_connecting = False
                         self.state = AppStates.DEVICE_CONNECTING
-                        log(f"Connecting to {addr} ({'random' if cmd.addr_type else 'public'})")
+                        log(f"Connecting to {addr} ({'random' if cmd.addr_type else 'public'})"
+                            + (f" + other ear {partner[0]}" if partner else ""))
                 elif cmd is not None and cmd.opcode == rbs.OP_DISCONNECT:
                     self.reply(cmd, rbs.RES_NOT_CONNECTED)
                 elif cmd is not None:
@@ -271,7 +356,7 @@ class RippleApp:
                 elif now > self.connect_deadline:
                     self.nrf.disconnect()
                     self.set_status_local(nl.LS_ERROR, nl.TIMEOUT)
-                    self.connect_failed("no answer from the nRF within 35 s")
+                    self.connect_failed(f"no answer from the nRF within {CONNECT_TIMEOUT_S:.0f} s")
 
             case AppStates.STREAM:
                 if phone_lost:
@@ -290,11 +375,18 @@ class RippleApp:
                     log("Hearing device disconnected")
                     self.state = AppStates.POLL_DEVICES
                 elif not self.beam.running:
-                    # Sound card vanished (UMA-8 or nRF USB unplugged)
-                    log("Audio stream died; disconnecting the hearing device")
-                    self.stop_stream()
-                    self.set_status_local(nl.LS_ERROR, nl.NRF_ERROR)
-                    self.state = AppStates.POLL_DEVICES
+                    # A sound card stream stopped (often Windows resetting the nRF USB
+                    # device). Reopen the audio first; the LE Audio link is still up.
+                    log(f"Audio stream died ({self.beam.dead_stream() or 'unknown'})")
+                    try:
+                        if self.beam.restarts >= 3:
+                            raise BeamStreamError("audio keeps dying (3 restarts)")
+                        self.beam.restart()
+                    except BeamStreamError as e:
+                        log(f"{e}; disconnecting the hearing device")
+                        self.stop_stream()
+                        self.set_status_local(nl.LS_ERROR, nl.NRF_ERROR)
+                        self.state = AppStates.POLL_DEVICES
                 # STATE 3 while streaming = stream paused by the aid: keep the audio open
 
             case _:
@@ -305,11 +397,9 @@ class RippleApp:
             case AppStates.POLL_DEVICES:
                 # Pull found devices from the buffer and send them to the phone
                 while self.devices:
-                    d = self.devices.popleft()
-                    self.ble.send_device(d)
-                    log(f"  found {nl.addr_from_bytes_lsb(d.addr)} {d.addr_type} "
-                        f"rssi {d.rssi:4} {d.name}")
+                    self.forward_device(self.devices.popleft())
                 if self.scan_done_pending:
+                    self.flush_unnamed()
                     self.ble.send_device(None, scan_done=True)
                     self.scan_done_pending = False
             case AppStates.STREAM:
@@ -362,7 +452,7 @@ async def run_app(args):
 
     # Audio (checked now so problems show up before the phone connects)
     beam = BeamStream(args.in_device_id, args.out_device_id, args.method, args.gain_shift,
-                      log=log)
+                      log=log, wng_min_db=args.wng)
     try:
         beam.check()
     except BeamStreamError as e:
@@ -375,7 +465,7 @@ async def run_app(args):
     except RuntimeError as e:
         sys.exit(f"BLE: {e}\nRun --test-ble for details.")
 
-    app = RippleApp(ble, nrf, beam, verbose=args.verbose)
+    app = RippleApp(ble, nrf, beam, verbose=args.verbose, group_ears=not args.show_both_ears)
     try:
         await app.run()
     finally:
@@ -394,18 +484,44 @@ def main():
                        help="type nRF commands by hand, with timestamps and diagnosis")
     tools.add_argument("--test-ble", action="store_true",
                        help="check this laptop can be a BLE peripheral; fake Ripple Case")
+    tools.add_argument("--calibrate", type=float, metavar="SEC",
+                       help="record SEC s of steady room sound, save per-mic gain trims "
+                            "(uma8_mic_gains.json, used automatically afterwards)")
+    tools.add_argument("--levels", action="store_true",
+                       help="live per-channel input levels; tap each mic to check the mapping")
+    tools.add_argument("--pattern", action="store_true",
+                       help="print the beam pattern for --method / --wng")
     p.add_argument("--nrf-port", help="nRF control serial port, e.g. COM7 (default: auto)")
     p.add_argument("--nrf-log", metavar="FILE", help="append all nRF UART traffic to FILE")
     p.add_argument("--in-device-id", help="UMA-8 input device number or name")
     p.add_argument("--out-device-id", help="nRF output device (default: 'Headphones (nRF5340')")
-    p.add_argument("--method", choices=["superdirective", "das"], default="superdirective")
+    p.add_argument("--method", choices=["superdirective", "das", "omni"], default="superdirective",
+                   help="beam design (default superdirective); omni = centre mic only, "
+                        "for A/B listening through the same LE Audio chain")
+    p.add_argument("--wng", type=float, metavar="DB",
+                   help="superdirective white-noise-gain floor in dB (default -6); "
+                        "higher = less hiss, wider low-frequency beam")
     p.add_argument("--gain-shift", type=int, default=1, help="+6 dB per step (default 1)")
-    p.add_argument("--verbose", action="store_true", help="show audio FIFO health while streaming")
+    p.add_argument("--verbose", action="store_true",
+                   help="show audio health while streaming (FIFO, overflows, limiting, mic checks)")
+    p.add_argument("--show-both-ears", action="store_true",
+                   help="list each ear of a pair separately (default: one entry per name)")
     args = p.parse_args()
 
     if args.list:
         import sounddevice as sd
         print(sd.query_devices())
+        return
+    if args.calibrate or args.levels or args.pattern:
+        import ripple_beamformer_nrf as rb
+        if args.wng is not None:
+            rb.WNG_MIN_DB = args.wng
+        if args.calibrate:
+            rb.calibrate(rb.device_arg(args.in_device_id), args.calibrate)
+        elif args.levels:
+            rb.show_levels(rb.device_arg(args.in_device_id))
+        else:
+            rb.print_beampattern(args.method)
         return
     if args.list_ports:
         nl.list_serial_ports()

@@ -1,0 +1,58 @@
+/*
+ * Ripple laptop demo: put the Ripple control link on the DK's built-in USB serial port.
+ * Apply AFTER ripple.overlay.
+ *
+ * The nRF5340 DK's debugger (interface MCU) exposes VCOM0 over its USB port, wired to
+ * P0.20 (nRF TX) and P0.22 (nRF RX). Normally uart0 (logs / console) sits there and the
+ * Ripple link (uart2) sits on P1.10/P1.11 for the ESP32. This overlay swaps their pins:
+ *
+ *   uart2 (Ripple link, ripple_link.c)  -> P0.20 TX / P0.22 RX  = VCOM0 on the debugger USB
+ *   uart0 (logs / console)              -> P1.10 TX / P1.11 RX  = unconnected header pins
+ *
+ * No code or Kconfig change: ripple_link.c still uses uart2. UART logs are no longer
+ * visible (they go to the unconnected pins). Remove this overlay to go back to the ESP32.
+ */
+
+&pinctrl {
+	/* Ripple link on VCOM0 */
+	uart2_default: uart2_default {
+		group1 {
+			psels = <NRF_PSEL(UART_TX, 0, 20)>;
+		};
+		group2 {
+			psels = <NRF_PSEL(UART_RX, 0, 22)>;
+			bias-pull-up;
+		};
+	};
+
+	uart2_sleep: uart2_sleep {
+		group1 {
+			psels = <NRF_PSEL(UART_TX, 0, 20)>,
+				<NRF_PSEL(UART_RX, 0, 22)>;
+			low-power-enable;
+		};
+	};
+
+	/* Logs / console moved off VCOM0 (RTS/CTS dropped) */
+	uart0_default: uart0_default {
+		group1 {
+			psels = <NRF_PSEL(UART_TX, 1, 10)>;
+		};
+		group2 {
+			psels = <NRF_PSEL(UART_RX, 1, 11)>;
+			bias-pull-up;
+		};
+	};
+
+	uart0_sleep: uart0_sleep {
+		group1 {
+			psels = <NRF_PSEL(UART_TX, 1, 10)>,
+				<NRF_PSEL(UART_RX, 1, 11)>;
+			low-power-enable;
+		};
+	};
+};
+
+&uart0 {
+	/delete-property/ hw-flow-control;
+};

@@ -1,12 +1,14 @@
 """
 nrf_link.py: laptop <-> nRF5340 DK control link (Ripple text protocol).
 
-The nRF runs the Ripple build of nRF Audio with ripple-usb.conf + ripple-usb.overlay, so
-the control UART is the DK's debugger USB serial port (VCOM0, "JLink CDC UART Port").
+The nRF runs the Ripple build of nRF Audio. With ripple-usb-cdc.conf/.overlay the control
+link is a USB serial port on the nRF's own USB (J3, next to the audio, one cable); with
+ripple-usb.conf/.overlay it's the DK's debugger port (J2, VCOM0, "JLink CDC UART Port").
 Protocol: firmware/ripple-control-protocol.md. This file replaces the ESP32's nrf_link.c.
 
     link = NrfLink(NrfLink.find_port())
     link.scan(10)              -> 0 (OK) or an error code
+    link.connect(a, 0, partner=(b, 0))   -> connect both ears of a pair
     ev = link.take_event()     -> NrfEvent or None (DEV / SCANDONE / STATE / READY)
 
 It can also be used on its own as a debug console:  python nrf_link.py --console
@@ -23,7 +25,8 @@ from serial.tools import list_ports
 
 BAUD = 115200
 REPLY_TIMEOUT_S = 0.3                          # same as the ESP32
-SEGGER_VID = 0x1366                            # J-Link OB on the nRF5340 DK
+SEGGER_VID = 0x1366                            # J-Link OB on the nRF5340 DK (J2)
+NORDIC_VID = 0x1915                            # nRF5340's own USB (J3), ripple-usb-cdc build
 
 # link_state numbers (same as the phone app's Status characteristic)
 LS_IDLE, LS_SCANNING, LS_CONNECTING, LS_CONNECTED, LS_STREAMING, LS_ERROR = range(6)
@@ -130,9 +133,9 @@ class ConnectDiagnosis:
             return (f"FAILED at {t:.1f} s before the link came up (error {ev.error}): "
                     "connection could not be created. Check the address type (0/1).")
         if ev.error == TIMEOUT:
-            return (f"FAILED at {t:.1f} s: link up at {self.acl_at:.1f} s but no audio "
-                    "stream within 30 s. Pairing, service discovery or stream setup "
-                    "stalled (often: device waits for bonding, or for the other ear).")
+            return (f"FAILED at {t:.1f} s: link up at {self.acl_at:.1f} s but not every ear "
+                    "was streaming within 60 s. Pairing, service discovery or stream setup "
+                    "stalled, or the second ear never connected (RTT log shows which).")
         if ev.error == NRF_ERROR:
             return (f"FAILED at {t:.1f} s: link up at {self.acl_at:.1f} s, then rejected: "
                     "pairing/security failed or no codec config the device accepts "
@@ -160,10 +163,13 @@ class NrfLink:
     # ------------------------------------------------------------- discovery --
     @staticmethod
     def candidate_ports():
+        """nRF's own USB serial (one-cable build) first, then the DK debugger, then the rest."""
         ports = list(list_ports.comports())
+        nordic = [p for p in ports if p.vid == NORDIC_VID]
         segger = [p for p in ports if p.vid == SEGGER_VID or "jlink" in
                   (p.description or "").lower().replace("-", "")]
-        return segger or ports
+        preferred = nordic + [p for p in segger if p not in nordic]
+        return preferred or ports
 
     @staticmethod
     def probe(port: str, tries: int = 3) -> bool:
@@ -282,9 +288,13 @@ class NrfLink:
     def scan_stop(self) -> int:
         return self.command("SCANSTOP")
 
-    def connect(self, addr: str, addr_type: int) -> int:
+    def connect(self, addr: str, addr_type: int, partner=None) -> int:
+        """partner: (addr, addr_type) of the other ear of a pair, or None."""
         self.diag.on_connect_sent()
-        return self.command(f"CONNECT {addr} {int(addr_type)}")
+        line = f"CONNECT {addr} {int(addr_type)}"
+        if partner is not None:
+            line += f" {partner[0]} {int(partner[1])}"
+        return self.command(line)
 
     def disconnect(self) -> int:
         return self.command("DISCONNECT")
@@ -307,7 +317,7 @@ def console(port: str, log_path: str = None):
 
     link = NrfLink(port, log_path, echo=echo)
     print(f"nRF console on {port}. Commands: PING, STATUS, SCAN <s>, SCANSTOP, "
-          "CONNECT <addr> <0|1>, DISCONNECT. Empty line or Ctrl+C quits.\n")
+          "CONNECT <addr> <0|1> [<addr2> <0|1>], DISCONNECT. Empty line or Ctrl+C quits.\n")
     link.request_status()
     try:
         while True:
@@ -327,8 +337,9 @@ def list_serial_ports():
     print("Serial ports (probing each with PING):")
     port = NrfLink.find_port(verbose=True)
     if not port:
-        print("\nNo port answered PING. Is the DK running the Ripple firmware built with "
-              "ripple-usb.conf + ripple-usb.overlay, and is its debugger USB plugged in?")
+        print("\nNo port answered PING. Is the DK running the Ripple firmware? One-cable build "
+              "(ripple-usb-cdc): plug in J3. Two-cable build (ripple-usb): plug in the "
+              "debugger port.")
     return port
 
 
