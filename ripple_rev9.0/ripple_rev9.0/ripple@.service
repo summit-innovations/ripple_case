@@ -61,5 +61,7 @@ RestartSec=5
 Nice=-10
 
 [Install]
-# Start at boot, and whenever the nRF is plugged in
-WantedBy=multi-user.target dev-ripple\x2dnrf.device
+# Start whenever the nRF's control port appears: at boot (udev announces devices that
+# are already plugged in) and on every replug. Not WantedBy=multi-user.target: that made
+# boot wait for the port and log "Dependency failed" when the nRF wasn't there yet.
+WantedBy=dev-ripple\x2dnrf.device

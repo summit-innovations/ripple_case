@@ -15,6 +15,7 @@
 #include "zbus_common.h"
 #include "ripple_link.h"
 #include "ripple_scan.h"
+#include "keys.h"         /* Zephyr host internal: struct bt_keys (see drop_stored_ltk) */
 
 LOG_MODULE_REGISTER(ripple_sm, LOG_LEVEL_INF);
 
@@ -212,10 +213,32 @@ int ripple_sm_secure_new_link(struct bt_conn *conn)
 
 	repair_mark(dst, true);
 	ret = bt_conn_set_security(conn, BT_SECURITY_L2 | BT_SECURITY_FORCE_PAIR);
+	if (ret == -EBUSY) {
+		/* The bud's own Security Request got there first. With no stored LTK
+		 * (drop_stored_ltk) Zephyr answered it with a fresh pairing too.
+		 */
+		return 0;
+	}
 	if (ret) {
 		repair_mark(dst, false);
 	}
 	return ret;
+}
+
+/* Pair once, then re-pair on every reconnect: forget the stored encryption key (LTK)
+ * before each link, but keep the bond's identity key (IRK), which is what lets the
+ * controller recognise the buds' private addresses. Without an LTK, Zephyr answers the
+ * buds' Security Request (which can arrive before ripple_sm_secure_new_link runs) with
+ * a fresh pairing instead of encrypting with a key the buds no longer accept.
+ * Only the RAM copy changes; the new pairing stores its own keys.
+ */
+static void drop_stored_ltk(const bt_addr_le_t *addr)
+{
+	struct bt_keys *keys = bt_keys_find_addr(BT_ID_DEFAULT, addr);
+
+	if (keys != NULL) {
+		keys->keys &= ~(BT_KEYS_LTK | BT_KEYS_LTK_P256 | BT_KEYS_PERIPH_LTK);
+	}
 }
 
 /* Bluetooth connection callbacks (run alongside Nordic's own in bt_mgmt.c). */
@@ -232,6 +255,7 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 	ripple_evt_t evt = {.type = EVT_ACL_DISCONNECTED, .arg = reason};
 
 	bt_addr_le_copy(&evt.addr, bt_conn_get_dst(conn));
+	drop_stored_ltk(&evt.addr);   /* the next link to this ear pairs fresh */
 	/* A re-pair cut short by the link ending: if the old bond is still there, the next
 	 * link is a plain encrypted reconnect (no pairing), so main.c must not wait for one.
 	 * Without a bond the next link pairs from scratch: keep the mark until it has.
@@ -461,6 +485,7 @@ static void partner_connect(void)
 	(void)bt_le_scan_stop();
 
 	conn = NULL;
+	drop_stored_ltk(&partner_addr);
 	ret = bt_conn_le_create(&partner_addr, BT_CONN_LE_CREATE_CONN, RIPPLE_CONN_PARAM, &conn);
 	if (ret) {
 		LOG_WRN("Second ear %s: create connection failed: %d", addr, ret);
@@ -519,6 +544,7 @@ static ripple_code_t connect_enter(const bt_addr_le_t *addr, const bt_addr_le_t 
 	/* Nordic's bt_mgmt callbacks release this reference on failure or
 	 * disconnect (same as in bt_mgmt_scan_for_conn.c), so don't keep it.
 	 */
+	drop_stored_ltk(addr);
 	ret = bt_conn_le_create(addr, BT_CONN_LE_CREATE_CONN, RIPPLE_CONN_PARAM, &conn);
 	if (ret) {
 		LOG_ERR("Create connection failed: %d", ret);
