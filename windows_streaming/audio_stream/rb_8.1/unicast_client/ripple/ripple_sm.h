@@ -47,3 +47,12 @@ bool ripple_sm_repairing(const bt_addr_le_t *addr);
 
 /* Called by main.c when pairing completes for addr. */
 void ripple_sm_repair_done(const bt_addr_le_t *addr);
+
+struct bt_conn;
+
+/* Called by bt_mgmt.c for every link the nRF creates, instead of plain
+ * bt_conn_set_security(conn, BT_SECURITY_L2). Pairs from scratch every time rather than
+ * encrypting with stored keys (the Galaxy Buds' copy goes stale, and a stale key ends in a
+ * dead link plus "pairing mode needed"). Returns bt_conn_set_security()'s result.
+ */
+int ripple_sm_secure_new_link(struct bt_conn *conn);

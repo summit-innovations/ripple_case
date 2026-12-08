@@ -197,6 +197,27 @@ void ripple_sm_repair_done(const bt_addr_le_t *addr)
 	repair_mark(addr, false);
 }
 
+/* Fresh pairing on every link. Stored keys are never used to encrypt, so the two sides'
+ * keys can't disagree; each link makes new ones (Just Works, the same security as before;
+ * CONFIG_BT_SMP_ALLOW_UNAUTH_OVERWRITE lets them replace the old bond). The buds accept
+ * this without pairing mode, as they already do when they've dropped their bond.
+ *
+ * The link is marked as repairing first, so main.c holds service discovery back until
+ * PAIRING_COMPLETE: discovery during key distribution stalls both (ATT timeout).
+ */
+int ripple_sm_secure_new_link(struct bt_conn *conn)
+{
+	const bt_addr_le_t *dst = bt_conn_get_dst(conn);
+	int ret;
+
+	repair_mark(dst, true);
+	ret = bt_conn_set_security(conn, BT_SECURITY_L2 | BT_SECURITY_FORCE_PAIR);
+	if (ret) {
+		repair_mark(dst, false);
+	}
+	return ret;
+}
+
 /* Bluetooth connection callbacks (run alongside Nordic's own in bt_mgmt.c). */
 static void on_connected(struct bt_conn *conn, uint8_t err)
 {
@@ -232,14 +253,16 @@ static void on_security_changed(struct bt_conn *conn, bt_security_t level,
 		return;
 	}
 	if (err != BT_SECURITY_ERR_PIN_OR_KEY_MISSING) {
-		/* Encryption with our stored key failed for another reason. With a bond on
-		 * our side, the likely cause is that the device holds a different key (it
-		 * goes silent, and the link times out). Not during a re-pair: that failure
-		 * is a pairing error, and the link drop ends the attempt as before.
+		/* Security failed. Either encryption with a stored key failed (the device
+		 * holds a different key: it goes silent and the link times out), or the
+		 * device refused the fresh pairing ripple_sm_secure_new_link() asked for.
+		 * Both mean it won't take us until it's in pairing mode: treat both as
+		 * stale keys (bond dropped; WAIT_PAIRING once every ear is down).
+		 * bt_mgmt.c disconnects the link.
 		 */
 		const bt_addr_le_t *dst = bt_conn_get_dst(conn);
 
-		if (bt_le_bond_exists(BT_ID_DEFAULT, dst) && !ripple_sm_repairing(dst)) {
+		if (bt_le_bond_exists(BT_ID_DEFAULT, dst) || ripple_sm_repairing(dst)) {
 			evt.type = EVT_KEY_STALE;
 			bt_addr_le_copy(&evt.addr, dst);
 			evt_post(&evt);
@@ -675,8 +698,8 @@ static void ripple_tick(const ripple_evt_t *evt)
 		int err = bt_unpair(BT_ID_DEFAULT, &evt->addr);
 
 		repair_mark(&evt->addr, true);
-		LOG_WRN("Encryption failed on a bonded device: keys out of sync? Removed our "
-			"bond (%d)", err);
+		LOG_WRN("Security failed (keys out of sync, or fresh pairing refused); removed "
+			"our bond (%d)", err);
 		if (state == RIPPLE_CONNECT && have_target &&
 		    (bt_addr_le_eq(&evt->addr, &target_addr) || is_partner(&evt->addr))) {
 			stale_key_seen = true;

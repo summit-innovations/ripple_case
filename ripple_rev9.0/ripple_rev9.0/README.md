@@ -23,6 +23,7 @@ The Pi serves the **same Ripple Control GATT service** as the ESP32 (spec in
 | `ble_peripheral_test.py` | Adapter check + fake Ripple Case (`--test-ble`) |
 | `99-ripple.rules` | udev rule: `/dev/ripple-nrf` symlink, keeps ModemManager off the port |
 | `ripple@.service`, `ripple.default` | systemd service (run at boot) and its settings |
+| `ripple_switch.py`, `ripple-switch@.service` | physical on/off switch for the service |
 | `../requirements-linux.txt` | pip packages for the Pi |
 
 ## Raspberry Pi setup (once)
@@ -96,6 +97,31 @@ Stop it (`sudo systemctl stop ripple@$USER`) before running `ripple_app.py` by h
 one program can hold the nRF's serial port. After editing the code or `/etc/default/ripple`:
 `sudo systemctl restart ripple@$USER`. On Raspberry Pi OS Desktop, logging in to the desktop
 starts PipeWire, which can take the sound cards away from the service (see above).
+
+## On/off switch (optional)
+
+A toggle switch turns the service on and off: `ripple_switch.py`, run by
+`ripple-switch@.service`. Wire the switch between **GPIO17 (pin 11)** and **GND (pin 9)**;
+no resistor (internal pull-up). Switch closed = Ripple on, open = off.
+
+```
+sudo apt install python3-gpiozero python3-lgpio
+sudo install -m 755 ripple_switch.py /usr/local/bin/ripple-switch
+sudo cp ripple-switch@.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ripple-switch@summit
+journalctl -u ripple-switch@summit -f
+```
+
+- **OFF:** stops `ripple@summit` with the same clean shutdown as Ctrl+C (earbuds
+  disconnected), and stops it again if it restarts (nRF replugged, reboot).
+- **ON:** starts it; it runs once the nRF is plugged in.
+- Other pin, or open = on: `SWITCH_ARGS=--pin 27 --on-when open` in
+  `/etc/default/ripple-switch`, then `sudo systemctl restart ripple-switch@summit`.
+- Test the wiring without touching the service:
+  `sudo python3 ripple_switch.py --unit ripple@summit.service --dry-run`, flip the switch.
+- The script runs as root, so it's installed to `/usr/local/bin`. After a `git pull` that
+  changes it, run the `install` line again.
 
 ## Finding the ports
 

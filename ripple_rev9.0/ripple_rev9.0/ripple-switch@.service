@@ -1,0 +1,30 @@
+# Ripple on/off switch: a toggle switch on a GPIO pin starts/stops ripple@<user>.service.
+# Instance name = the same user as ripple@<user>, e.g. ripple-switch@summit.
+#
+# Install (from this folder):
+#   sudo apt install python3-gpiozero python3-lgpio
+#   sudo install -m 755 ripple_switch.py /usr/local/bin/ripple-switch
+#   sudo cp ripple-switch@.service /etc/systemd/system/
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now ripple-switch@summit
+#   journalctl -u ripple-switch@summit -f
+#
+# Options (pin, which position is ON): in /etc/default/ripple-switch, e.g.
+#   SWITCH_ARGS=--pin 27 --on-when open
+# The script runs as root (systemctl needs it), so it's installed into /usr/local/bin
+# rather than run from the home folder. After changing ripple_switch.py, install it again.
+
+[Unit]
+Description=Ripple on/off switch for ripple@%i.service
+
+[Service]
+Type=simple
+Environment=SWITCH_ARGS=
+EnvironmentFile=-/etc/default/ripple-switch
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 /usr/local/bin/ripple-switch --unit ripple@%i.service $SWITCH_ARGS
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

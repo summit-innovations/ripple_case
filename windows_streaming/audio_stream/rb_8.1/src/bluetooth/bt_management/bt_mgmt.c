@@ -21,6 +21,10 @@
 #include "bt_mgmt_adv_internal.h"
 #include "button_assignments.h"
 
+#if defined(RIPPLE_CONTROL)
+#include "ripple_sm.h"
+#endif
+
 #include <zephyr/logging/log.h>
 LOG_MODULE_REGISTER(bt_mgmt, CONFIG_BT_MGMT_LOG_LEVEL);
 
@@ -114,7 +118,14 @@ static void connected_cb(struct bt_conn *conn, uint8_t err)
 	ERR_CHK(ret);
 
 	if (IS_ENABLED(CONFIG_BT_CENTRAL)) {
+#if defined(RIPPLE_CONTROL)
+		/* Ripple: pair from scratch on every link instead of encrypting with
+		 * stored keys, which go out of sync with the Galaxy Buds (ripple_sm.c).
+		 */
+		ret = ripple_sm_secure_new_link(conn);
+#else
 		ret = bt_conn_set_security(conn, BT_SECURITY_L2);
+#endif
 		if (ret) {
 			LOG_ERR("Failed to set security to L2: %d", ret);
 		}
