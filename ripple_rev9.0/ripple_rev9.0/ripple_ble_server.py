@@ -55,6 +55,7 @@ OP_NAMES = {1: "START_SCAN", 2: "STOP_SCAN", 3: "CONNECT", 4: "DISCONNECT", 5: "
 # Result codes (0-6 same as the nRF's) + 7
 RES_OK, RES_UNKNOWN_OPCODE, RES_BAD_ARGS, RES_BUSY = 0, 1, 2, 3
 RES_TIMEOUT, RES_NRF_ERROR, RES_NOT_CONNECTED, RES_BAD_VERSION = 4, 5, 6, 7
+RES_PAIRING_NEEDED = 8         # Status.error only: device must be put in pairing mode
 
 
 @dataclass

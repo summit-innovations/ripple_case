@@ -40,8 +40,10 @@ LINK_STATES = {0: "idle", 1: "scanning", 2: "connecting", 3: "connected",
 
 # result / error codes (shared with the phone app)
 OK, UNKNOWN, BAD_ARGS, BUSY, TIMEOUT, NRF_ERROR, NOT_CONNECTED = range(7)
+PAIRING_NEEDED = 8             # 7 is the phone link's "bad version"
 ERRORS = {0: "OK", 1: "unknown command", 2: "bad arguments", 3: "busy",
-          4: "timeout", 5: "nRF / Bluetooth error", 6: "not connected / link lost"}
+          4: "timeout", 5: "nRF / Bluetooth error", 6: "not connected / link lost",
+          8: "put the device in pairing mode"}
 
 NO_ADDR = "00:00:00:00:00:00"
 
@@ -133,10 +135,18 @@ class ConnectDiagnosis:
         if ev.link_state == LS_STREAMING:
             self.t0 = None
             return f"streaming after {t:.1f} s (link up at {self.acl_at or 0:.1f} s)"
+        if ev.link_state == LS_CONNECTING and ev.error == PAIRING_NEEDED:
+            self.acl_at = None             # the retry starts from scratch
+            return (f"at {t:.1f} s: the device lost its pairing with the nRF (keys out of "
+                    "sync). PUT IT IN PAIRING MODE NOW; the nRF waits 30 s for it.")
         if ev.link_state != LS_ERROR:
             return None
         self.t0 = None
         acl = self.acl_at is not None
+        if ev.error == PAIRING_NEEDED:
+            return (f"FAILED at {t:.1f} s: the device lost its pairing with the nRF and "
+                    "never showed up in pairing mode. Put it in pairing mode, scan again "
+                    "and connect.")
         if not acl and ev.error == TIMEOUT:
             return (f"FAILED at {t:.1f} s: the Bluetooth link never came up. The device "
                     "isn't accepting connections: not in pairing mode, already connected "

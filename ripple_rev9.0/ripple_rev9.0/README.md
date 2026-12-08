@@ -35,13 +35,13 @@ DSP. Power the Pi with its official supply: the UMA-8 and the DK both draw from 
 sudo apt update
 sudo apt install python3-venv python3-numpy libportaudio2 bluez
 sudo usermod -aG dialout,audio,bluetooth $USER        # then log out and back in
-python3 -m venv --system-site-packages ~/ripple-venv
-~/ripple-venv/bin/pip install -r ../requirements-linux.txt
+python3 -m venv --system-site-packages ../.venv
+../.venv/bin/pip install -r ../requirements-linux.txt
 sudo cp 99-ripple.rules /etc/udev/rules.d/ && sudo udevadm control --reload-rules && sudo udevadm trigger
 sudo rfkill unblock bluetooth && bluetoothctl power on
 ```
 
-Then (with `source ~/ripple-venv/bin/activate`):
+Then (with `source ../.venv/bin/activate`):
 
 ```
 python ripple_app.py --test-ble       # 1. can the Pi be a BLE peripheral? (fake case, no nRF)
@@ -69,7 +69,8 @@ will answer `PING`.
 
 Once the steps above work by hand, install the service. `ripple@.service` is a template:
 the part after `@` is the Pi user that owns the files. It expects the code in
-`/home/<user>/ripple_rev9.0/ripple_rev9.0/` and the venv in `/home/<user>/ripple-venv/`;
+`/home/<user>/ripple_case/ripple_rev9.0/ripple_rev9.0/` and the venv in
+`/home/<user>/ripple_case/ripple_rev9.0/.venv/`;
 edit `WorkingDirectory` / `ExecStart` in the unit if yours differ. The udev rule
 (`99-ripple.rules`) is required: the service follows `/dev/ripple-nrf`.
 
@@ -147,6 +148,14 @@ The UMA-8 is the device with 8 input channels (RAW firmware).
 
 Moore actions: POLL_DEVICES forwards `DEV`/`SCANDONE` to the phone; STREAM prints FIFO
 health with `--verbose`. `STATE 3` during STREAM (aid paused the stream) keeps the audio open.
+
+**Keys out of sync (error 8, firmware rev 9.0).** If the earbuds reject the nRF's stored
+keys, the nRF deletes its bond and sends `STATE 2 8`: it scans for up to 30 s and
+reconnects, pairing from scratch, as soon as the earbuds show up in pairing mode. The Pi
+logs "PUT IT IN PAIRING MODE NOW" and extends its own timeout to match. If they don't show
+up, `STATE 5 8` ends the attempt. The phone sees the same code in Status.error; the app
+change is in `../PHONE_APP_CHANGE_pairing_needed.md`. Test it without earbuds:
+`--test-ble`, connect to "Fake Right Aid".
 
 **Differences from the ESP32:** a phone disconnect stops the stream (the ESP32 keeps
 playing), and there is a PHONE_CONNECTING state.

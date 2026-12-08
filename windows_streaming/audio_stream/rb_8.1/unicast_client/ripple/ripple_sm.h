@@ -18,6 +18,12 @@
  *                                                         v
  *                                                      [STREAM] --link lost / DISCONNECT--> [POLL]
  *
+ *   [CONNECT] --every ear dropped on out-of-sync keys (bonds deleted)--> [WAIT_PAIRING]
+ *   [WAIT_PAIRING]: scan up to 30 s, STATE 2 error 8 ("put it in pairing mode")
+ *        --device seen at its own address--> [CONNECT] (fresh pairing)
+ *        --30 s, nothing--> [CONNECT_FAILED] (STATE 5 error 8)
+ *        --DISCONNECT--> [POLL]
+ *
  * The ESP32-S3 drives it over UART (ripple_link). Pairing, service discovery,
  * codec setup and LC3 streaming stay in Nordic's unicast client; this module
  * only decides when to scan, what to connect to, and reports progress.

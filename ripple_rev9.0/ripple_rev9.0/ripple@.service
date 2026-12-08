@@ -2,8 +2,8 @@
 #
 # Template unit: the instance name is the Pi user that owns the files, e.g. ripple@pi.
 # It expects (edit the paths below if yours differ):
-#   code   /home/<user>/ripple_rev9.0/ripple_rev9.0/
-#   venv   /home/<user>/ripple-venv/          (see ../requirements-linux.txt)
+#   code   /home/<user>/ripple_case/ripple_rev9.0/ripple_rev9.0/   (the git repo in ~)
+#   venv   /home/<user>/ripple_case/ripple_rev9.0/.venv/         (see ../requirements-linux.txt)
 #   udev   /etc/udev/rules.d/99-ripple.rules  (gives /dev/ripple-nrf, needed below)
 #
 # Install:
@@ -23,7 +23,7 @@
 
 [Unit]
 Description=Ripple Case controller (phone app -> Pi -> nRF5340 -> LE Audio) for %i
-Documentation=file:///home/%i/ripple_rev9.0/ripple_rev9.0/README.md
+Documentation=file:///home/%i/ripple_case/ripple_rev9.0/ripple_rev9.0/README.md
 # The nRF control port (udev rule 99-ripple.rules). BindsTo: stop when it disappears.
 BindsTo=dev-ripple\x2dnrf.device
 After=dev-ripple\x2dnrf.device
@@ -40,7 +40,7 @@ Type=simple
 User=%i
 # dialout: /dev/ttyACM*; audio: sound cards; bluetooth: BlueZ D-Bus
 SupplementaryGroups=dialout audio bluetooth
-WorkingDirectory=/home/%i/ripple_rev9.0/ripple_rev9.0
+WorkingDirectory=/home/%i/ripple_case/ripple_rev9.0/ripple_rev9.0
 Environment=PYTHONUNBUFFERED=1
 Environment=RIPPLE_ARGS=
 EnvironmentFile=-/etc/default/ripple
@@ -48,7 +48,7 @@ EnvironmentFile=-/etc/default/ripple
 # Make sure the adapter is on ("+" runs these as root; "-" ignores failures)
 ExecStartPre=-+/usr/sbin/rfkill unblock bluetooth
 ExecStartPre=-+/usr/bin/timeout 5 /usr/bin/bluetoothctl power on
-ExecStart=/home/%i/ripple-venv/bin/python ripple_app.py $RIPPLE_ARGS
+ExecStart=/home/%i/ripple_case/ripple_rev9.0/.venv/bin/python ripple_app.py $RIPPLE_ARGS
 
 # Stop with SIGINT (= Ctrl+C) so ripple_app.py cleans up: DISCONNECT to the nRF,
 # close the audio streams, remove the BLE service. SIGTERM would skip all of that.

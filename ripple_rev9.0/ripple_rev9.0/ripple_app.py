@@ -41,6 +41,7 @@ from beam_stream import BeamStream, BeamStreamError
 
 TICK_S = 0.02                    # state machine period (the ESP32 used 20 ms too)
 CONNECT_TIMEOUT_S = 65.0         # nRF gives up at 60 s (both ears); this is the backstop
+PAIRING_WAIT_S = 30.0            # nRF waits this long for a device to enter pairing mode
 PHONE_READY_WARN_S = 10.0        # warn if the phone subscribes only partly
 PHONE_LOST_DEBOUNCE_S = 1.5      # ignore brief subscription gaps (app re-subscribing)
 REQUIRED_SUBS = {"status", "devices", "result"}
@@ -345,8 +346,19 @@ class RippleApp:
                     self.reply(cmd, rbs.RES_BUSY)
                 elif ls == nl.LS_STREAMING:
                     self.start_audio_or_fail()
+                elif nrf_changed and ls == nl.LS_CONNECTING and \
+                        self.status.error == nl.PAIRING_NEEDED:
+                    # Keys out of sync: the nRF waits for the device in pairing mode,
+                    # then starts a fresh 60 s attempt. Wait as long as it does.
+                    self.saw_connecting = True
+                    self.connect_deadline = now + PAIRING_WAIT_S + CONNECT_TIMEOUT_S
+                    log("The hearing device lost its pairing: PUT IT IN PAIRING MODE NOW "
+                        f"(the nRF waits {PAIRING_WAIT_S:.0f} s)")
                 elif nrf_changed and ls in (nl.LS_CONNECTING, nl.LS_CONNECTED):
                     self.saw_connecting = True
+                    if ls == nl.LS_CONNECTING:     # nRF (re)started its own 60 s attempt
+                        self.connect_deadline = max(self.connect_deadline,
+                                                    now + CONNECT_TIMEOUT_S)
                 elif nrf_changed and (ls == nl.LS_ERROR or (
                         self.saw_connecting and ls in (nl.LS_IDLE, nl.LS_SCANNING))):
                     # nRF already sent the error in its STATE line (forwarded to the phone).

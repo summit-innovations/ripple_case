@@ -27,6 +27,7 @@ ZBUS_CHAN_DECLARE(le_audio_chan);
 #define RIPPLE_CONNECT_TIMEOUT_MS  60000 /* both ears: ACL + pairing + discovery + streams */
 #define RIPPLE_PARTNER_TRIES       3     /* connection attempts for the second ear */
 #define RIPPLE_SET_SETTLE_MS       8000  /* all ears up + audio started this long: streaming */
+#define RIPPLE_PAIRING_WAIT_MS     30000 /* keys out of sync: wait this long for pairing mode */
 #define RIPPLE_REPORTS_PER_TICK    4     /* DEV lines sent per tick */
 #define RIPPLE_STACK_SIZE          2048
 #define RIPPLE_THREAD_PRIO         K_PRIO_PREEMPT(6)
@@ -45,6 +46,7 @@ typedef enum {
 	RIPPLE_CONNECT,
 	RIPPLE_CONNECT_FAILED,
 	RIPPLE_STREAM,
+	RIPPLE_WAIT_PAIRING,  /* keys out of sync: scanning until the device shows up again */
 } ripple_state_t;
 
 typedef enum {
@@ -80,6 +82,11 @@ typedef enum {
 	CODE_TIMEOUT = 4,
 	CODE_NRF_ERROR = 5,
 	CODE_NOT_CONNECTED = 6,
+	/* 7 is used by the phone link only (bad payload version). */
+	/* The device lost our pairing keys and won't accept a connection until it is in
+	 * pairing mode. With STATE 2: waiting for it now. With STATE 5: gave up waiting.
+	 */
+	CODE_PAIRING_NEEDED = 8,
 } ripple_code_t;
 
 /* link_state in STATE lines; same numbers as the app's Status.link_state. */
@@ -121,10 +128,13 @@ static int64_t first_stream_ms;    /* when the first stream of this attempt star
 
 /* Out-of-sync keys: both sides have a bond but different keys, so encryption fails and the
  * link dies (seen as "Security failed ... err 9" then reason 0x08). We delete our bond and
- * retry the CONNECT once; the retry pairs from scratch.
+ * retry the CONNECT once, pairing from scratch. The device doesn't accept connections at
+ * its public address again until it's in pairing mode, so the retry waits in
+ * WAIT_PAIRING until a scan sees it there (or gives up with CODE_PAIRING_NEEDED).
  */
 static bool stale_key_seen;        /* this attempt: a target ear's bond was dropped as stale */
 static bool stale_retry_used;      /* this CONNECT command already retried once */
+static int64_t pairing_deadline_ms; /* WAIT_PAIRING: give up at this time */
 
 K_MSGQ_DEFINE(evt_q, sizeof(ripple_evt_t), RIPPLE_EVT_QUEUE_LEN, 4);
 K_THREAD_STACK_DEFINE(ripple_stack, RIPPLE_STACK_SIZE);
@@ -314,6 +324,8 @@ static ripple_link_state_t current_link_state(void)
 		return ripple_scan_is_running() ? LINK_SCANNING : LINK_IDLE;
 	case RIPPLE_CONNECT:
 		return acl_up ? LINK_CONNECTED : LINK_CONNECTING;
+	case RIPPLE_WAIT_PAIRING:
+		return LINK_CONNECTING;
 	case RIPPLE_CONNECT_FAILED:
 		return LINK_ERROR;
 	case RIPPLE_STREAM:
@@ -496,6 +508,50 @@ static ripple_code_t connect_enter(const bt_addr_le_t *addr, const bt_addr_le_t 
 	return CODE_OK;
 }
 
+/* Mealy action for CONNECT -> WAIT_PAIRING: every ear dropped on stale keys and our bonds
+ * are gone. Scan (fresh table) until an ear shows up at its own address again.
+ */
+static void wait_pairing_enter(void)
+{
+	int ret;
+
+	stale_retry_used = true;
+	acl_up = false;
+	ret = ripple_scan_start();
+	if (ret) {
+		/* Can't watch for it: give up now with the same advice. */
+		fail_code = CODE_PAIRING_NEEDED;
+		state = RIPPLE_CONNECT_FAILED;
+		return;
+	}
+	pairing_deadline_ms = now_ms() + RIPPLE_PAIRING_WAIT_MS;
+	state = RIPPLE_WAIT_PAIRING;
+	LOG_WRN("Keys out of sync: waiting up to %d s for the device in pairing mode",
+		RIPPLE_PAIRING_WAIT_MS / 1000);
+	report_state(LINK_CONNECTING, CODE_PAIRING_NEEDED);
+}
+
+/* WAIT_PAIRING: has the scan seen the target or its partner at its own address? */
+static bool pairing_target_seen(bt_addr_le_t *first, bt_addr_le_t *second, bool *has_second)
+{
+	struct ripple_dev dev;
+
+	if (ripple_scan_lookup(&target_addr, &dev)) {
+		bt_addr_le_copy(first, &target_addr);
+		bt_addr_le_copy(second, &partner_addr);
+		*has_second = have_partner;
+		return true;
+	}
+	if (have_partner && ripple_scan_lookup(&partner_addr, &dev)) {
+		/* The other ear came back first: connect it first, then the target. */
+		bt_addr_le_copy(first, &partner_addr);
+		bt_addr_le_copy(second, &target_addr);
+		*has_second = true;
+		return true;
+	}
+	return false;
+}
+
 /* A connection we didn't ask for (bonded device reconnecting via bt_mgmt). */
 static void connect_adopt(const bt_addr_le_t *addr)
 {
@@ -538,7 +594,9 @@ static bool command_parse(char *line, ripple_evt_t *evt)
 		return false;
 	}
 	if (strcmp(cmd, "STATUS") == 0) {
-		report_state(current_link_state(), CODE_OK);
+		/* While waiting for pairing mode, keep telling the controller why. */
+		report_state(current_link_state(),
+			     state == RIPPLE_WAIT_PAIRING ? CODE_PAIRING_NEEDED : CODE_OK);
 		return false;
 	}
 	if (strcmp(cmd, "SCAN") == 0) {
@@ -745,20 +803,11 @@ static void ripple_tick(const ripple_evt_t *evt)
 		} else if (evt->type == EVT_ACL_DISCONNECTED && acl_up && num_connected() == 0 &&
 			   stale_key_seen && !stale_retry_used) {
 			/* Every ear dropped after an encryption failure on stale keys, and
-			 * our bonds are gone now: try once more, pairing from scratch.
+			 * our bonds are gone now. The device only accepts a connection again
+			 * once it's in pairing mode: wait for it to show up in a scan.
 			 */
-			bt_addr_le_t addr = target_addr;
-			bt_addr_le_t partner = partner_addr;
-			bool had_partner = have_partner;
-
-			stale_retry_used = true;
-			LOG_WRN("Retrying the connection with a fresh pairing");
-			code = connect_enter(&addr, had_partner ? &partner : NULL);
-			if (code != CODE_OK) {
-				fail_code = code;
-				disconnect_all();
-				state = RIPPLE_CONNECT_FAILED;
-			}
+			disconnect_all();      /* stop bt_mgmt looking for the other ear */
+			wait_pairing_enter();  /* sets state */
 		} else if (evt->type == EVT_ACL_FAILED || evt->type == EVT_NO_VALID_CFG ||
 			   (evt->type == EVT_ACL_DISCONNECTED && acl_up && num_connected() == 0)) {
 			/* Unable to connect (create failed, pairing/security failed,
@@ -796,6 +845,43 @@ static void ripple_tick(const ripple_evt_t *evt)
 		}
 		/* Otherwise: while not connected, keep waiting. */
 		break;
+
+	case RIPPLE_WAIT_PAIRING: {
+		bt_addr_le_t first;
+		bt_addr_le_t second;
+		bool has_second = false;
+
+		if (evt->type == EVT_CMD_DISCONNECT) {
+			/* User cancelled */
+			reply("DISCONNECT", CODE_OK);
+			(void)ripple_scan_stop();
+			state = RIPPLE_POLL;
+			poll_enter();
+		} else if (evt->type == EVT_CMD_SCAN || evt->type == EVT_CMD_CONNECT) {
+			reply(evt->type == EVT_CMD_SCAN ? "SCAN" : "CONNECT", CODE_BUSY);
+		} else if (evt->type == EVT_CMD_SCAN_STOP) {
+			reply("SCANSTOP", CODE_OK);
+		} else if (pairing_target_seen(&first, &second, &has_second)) {
+			/* It's back at its own address (pairing mode): connect, pairing
+			 * from scratch. connect_enter() stops the scan and reports STATE 2.
+			 */
+			LOG_INF("Device is back; connecting with a fresh pairing");
+			code = connect_enter(&first, has_second ? &second : NULL);
+			if (code == CODE_OK) {
+				state = RIPPLE_CONNECT;
+			} else {
+				fail_code = code;
+				state = RIPPLE_CONNECT_FAILED;
+			}
+		} else if (now_ms() >= pairing_deadline_ms) {
+			LOG_WRN("Device never showed up in pairing mode: giving up");
+			(void)ripple_scan_stop();
+			fail_code = CODE_PAIRING_NEEDED;
+			state = RIPPLE_CONNECT_FAILED;
+		}
+		/* EVT_ACL_* / stream events: nothing is connected or being connected. */
+		break;
+	}
 
 	case RIPPLE_CONNECT_FAILED:
 		/* The failure message went out last tick; back to polling. */
@@ -849,6 +935,12 @@ static void ripple_tick(const ripple_evt_t *evt)
 	case RIPPLE_CONNECT:
 	case RIPPLE_STREAM:
 		/* Nothing: the nRF Audio app moves the audio (I2S -> LC3 -> ISO). */
+		break;
+
+	case RIPPLE_WAIT_PAIRING:
+		/* Nothing: the scan table is checked on every tick above. Found devices
+		 * aren't sent as DEV lines; the controller isn't polling.
+		 */
 		break;
 
 	case RIPPLE_POLL: {

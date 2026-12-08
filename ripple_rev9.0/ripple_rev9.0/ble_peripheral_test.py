@@ -7,7 +7,9 @@ ble_peripheral_test.py: can this computer (Raspberry Pi or laptop) act as the Ri
    supports the BLE peripheral role (Windows).
 2. Advertises the real Ripple Control service (same code as ripple_app.py).
 3. Acts as a FAKE Ripple Case, with no nRF or audio needed: START_SCAN reports two
-   made-up hearing devices, CONNECT goes connecting -> connected -> streaming,
+   made-up hearing devices, CONNECT to the left aid goes connecting -> connected -> streaming;
+   CONNECT to the right aid acts out "keys out of sync" (Status error 8: waiting for
+   pairing mode, then giving up after 10 s), to test the phone app's message;
    DISCONNECT goes back to idle.
 4. Prints every subscription change and command, so you can confirm Windows notices
    when the phone connects AND when it disconnects (close the app / turn off its
@@ -113,9 +115,17 @@ async def fake_case(ble: rbs.RippleBleServer):
             elif cmd.opcode == rbs.OP_CONNECT:
                 d = next((d for d in FAKE_DEVICES if d.addr == cmd.addr), None)
                 nm = d.name if d else ""
-                status = rbs.Status(2, cmd.addr, cmd.addr_type, -60, 0, nm)
-                plan = [(now + 1.5, rbs.Status(3, cmd.addr, cmd.addr_type, -60, 0, nm)),
-                        (now + 3.0, rbs.Status(4, cmd.addr, cmd.addr_type, -60, 0, nm))]
+                st = lambda ls, err=0: rbs.Status(ls, cmd.addr, cmd.addr_type, -60, err, nm)
+                status = st(2)
+                if d is FAKE_DEVICES[1]:
+                    # Keys out of sync: link up, dropped, nRF waits for pairing mode
+                    # (STATE 2 + error 8), then gives up (STATE 5 + error 8).
+                    plan = [(now + 1.5, st(3)),
+                            (now + 4.0, st(2, rbs.RES_PAIRING_NEEDED)),
+                            (now + 14.0, st(5, rbs.RES_PAIRING_NEEDED)),
+                            (now + 14.5, rbs.Status(0))]
+                else:
+                    plan = [(now + 1.5, st(3)), (now + 3.0, st(4))]
             elif cmd.opcode == rbs.OP_DISCONNECT:
                 if status.link_state in (2, 3, 4):
                     status, plan = rbs.Status(0), []
@@ -141,7 +151,7 @@ async def fake_case(ble: rbs.RippleBleServer):
             else:
                 status = step
                 ble.set_status(status)
-                log(f"  Status: link_state {status.link_state}")
+                log(f"  Status: link_state {status.link_state}, error {status.error}")
         await asyncio.sleep(0.05)
 
 

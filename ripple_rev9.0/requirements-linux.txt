@@ -3,8 +3,8 @@
 # Install the system libraries first:
 #   sudo apt install python3-venv python3-numpy libportaudio2 bluez
 # then:
-#   python3 -m venv --system-site-packages ~/ripple-venv
-#   ~/ripple-venv/bin/pip install -r requirements-linux.txt
+#   python3 -m venv --system-site-packages .venv
+#   .venv/bin/pip install -r requirements-linux.txt
 #
 # Differences from requirements.txt (Windows):
 #   - bleak_winrt and pysetupdi are dropped: Windows only. On Linux, bless talks to
