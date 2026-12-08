@@ -1,0 +1,19 @@
+/*
+ * Ripple laptop demo, ONE cable: audio AND control both on the nRF5340's own USB port (J3).
+ * Use INSTEAD of ripple.overlay + ripple-usb.overlay, together with ripple-usb-cdc.conf.
+ *
+ * Adds a USB serial port (CDC ACM) next to the nRF Audio USB sound card. nRF Audio's
+ * audio_usb_init.c registers every USB class in the devicetree (usbd_register_all_classes),
+ * so this node is all it takes: Windows sees "nRF5340 USB Audio" as a composite device with
+ * the sound card plus a "USB Serial Device (COMx)". ripple_link.c uses this port when the
+ * ripple_cdc label exists, and uart2 otherwise.
+ *
+ * J2 (debugger) is then only needed to flash. Logs (UART0 / RTT) aren't visible without it.
+ */
+
+&zephyr_udc0 {
+	ripple_cdc: cdc_acm_uart0 {
+		compatible = "zephyr,cdc-acm-uart";
+		label = "Ripple Control";
+	};
+};

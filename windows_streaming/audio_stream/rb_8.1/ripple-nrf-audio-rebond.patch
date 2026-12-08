@@ -1,0 +1,49 @@
+diff --git a/src/bluetooth/bt_management/bt_mgmt.c b/src/bluetooth/bt_management/bt_mgmt.c
+index 3fc26b7a..b1bb3486 100644
+--- a/src/bluetooth/bt_management/bt_mgmt.c
++++ b/src/bluetooth/bt_management/bt_mgmt.c
+@@ -179,4 +179,12 @@ static void security_changed_cb(struct bt_conn *conn, bt_security_t level, enum
+ 				bt_security_err_to_str(err));
+ 		}
++
++		if (IS_ENABLED(RIPPLE_CONTROL) && err == BT_SECURITY_ERR_PIN_OR_KEY_MISSING) {
++			/* Ripple: the peer lost our bond. Keep the link up; ripple_sm pairs
++			 * again on it (BT_SECURITY_FORCE_PAIR) instead of dropping the bond.
++			 */
++			return;
++		}
++
+ 		ret = bt_conn_disconnect(conn, BT_HCI_ERR_AUTH_FAIL);
+ 		if (ret == -ENOTCONN) {
+diff --git a/unicast_client/main.c b/unicast_client/main.c
+index 8f5f5dbd..2eb4eee7 100644
+--- a/unicast_client/main.c
++++ b/unicast_client/main.c
+@@ -473,4 +473,12 @@ static void bt_mgmt_evt_handler(const struct zbus_channel *chan)
+ 
+ 		ret = srv_store_add_by_conn(msg->conn);
++		if (IS_ENABLED(RIPPLE_CONTROL) && ret == -EALREADY) {
++			/* Ripple: a bud that paired again keeps its server_store entry (see
++			 * BT_MGMT_BOND_DELETED); SECURITY_CHANGED already started discovery.
++			 */
++			srv_store_unlock();
++			return;
++		}
++
+ 		if (ret) {
+ 			LOG_ERR("Failed to add server to store: %d", ret);
+@@ -513,4 +521,13 @@ static void bt_mgmt_evt_handler(const struct zbus_channel *chan)
+ 		LOG_DBG("Bond deleted");
+ 
++		if (IS_ENABLED(RIPPLE_CONTROL)) {
++			/* Ripple: keep the server_store entry. Removing it zeroes its
++			 * cap_streams, which are still members of the unicast group, so the
++			 * next start fails with "not in a unicast group" (-EINVAL). The bud
++			 * pairs again under the same address and reuses the entry.
++			 */
++			break;
++		}
++
+ 		ret = srv_store_lock(SRV_STORE_LOCK_WAIT_TIME_MS);
+ 		ERR_CHK_MSG(ret, "Failed to lock server store");
+		
