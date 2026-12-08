@@ -6,6 +6,10 @@ link is a USB serial port on the nRF's own USB (J3, next to the audio, one cable
 ripple-usb.conf/.overlay it's the DK's debugger port (J2, VCOM0, "JLink CDC UART Port").
 Protocol: firmware/ripple-control-protocol.md. This file replaces the ESP32's nrf_link.c.
 
+Port names: Linux / Raspberry Pi /dev/ttyACM0, /dev/ttyACM1, ... (stable names under
+/dev/serial/by-id/); Windows COMx. Only USB serial ports are probed, never the Pi's own
+UARTs (/dev/ttyAMA*, /dev/ttyS*). Linux needs the user in the "dialout" group.
+
     link = NrfLink(NrfLink.find_port())
     link.scan(10)              -> 0 (OK) or an error code
     link.connect(a, 0, partner=(b, 0))   -> connect both ears of a pair
@@ -25,6 +29,7 @@ from serial.tools import list_ports
 
 BAUD = 115200
 REPLY_TIMEOUT_S = 0.3                          # same as the ESP32
+LOST_AFTER_ERRORS = 3                          # consecutive read errors (~1.5 s) = port gone
 SEGGER_VID = 0x1366                            # J-Link OB on the nRF5340 DK (J2)
 NORDIC_VID = 0x1915                            # nRF5340's own USB (J3), ripple-usb-cdc build
 
@@ -55,6 +60,14 @@ class NrfEvent:
     link_state: int = LS_IDLE      # STATE only
     error: int = OK                # STATE only
     dev: NrfDevice = field(default_factory=NrfDevice)
+
+
+def _open_serial(port: str, timeout: float) -> serial.Serial:
+    """Open the port. On Linux it's opened exclusively, so a second copy of the app (or a
+    --list-ports probe while the app runs) fails cleanly instead of stealing replies."""
+    if sys.platform == "win32":                # Windows ports are always exclusive
+        return serial.Serial(port, BAUD, timeout=timeout)
+    return serial.Serial(port, BAUD, timeout=timeout, exclusive=True)
 
 
 def addr_to_bytes_lsb(addr: str) -> bytes:
@@ -148,7 +161,7 @@ class NrfLink:
     def __init__(self, port: str, log_path: str = None, echo=None):
         """echo: optional function(direction, line) called for every line (debugging)."""
         self.port = port
-        self.ser = serial.Serial(port, BAUD, timeout=0.05)
+        self.ser = _open_serial(port, timeout=0.05)
         self._events: "queue.Queue[NrfEvent]" = queue.Queue()
         self._replies: "queue.Queue[tuple]" = queue.Queue()
         self._cmd_lock = threading.Lock()
@@ -156,6 +169,7 @@ class NrfLink:
         self._echo = echo
         self.diag = ConnectDiagnosis()
         self.last_diagnosis = None
+        self.lost = False                          # True once the port is gone for good
         self._stop = False
         self._thread = threading.Thread(target=self._reader, name="nrf-reader", daemon=True)
         self._thread.start()
@@ -163,8 +177,11 @@ class NrfLink:
     # ------------------------------------------------------------- discovery --
     @staticmethod
     def candidate_ports():
-        """nRF's own USB serial (one-cable build) first, then the DK debugger, then the rest."""
-        ports = list(list_ports.comports())
+        """nRF's own USB serial (one-cable build) first, then the DK debugger, then any
+        other USB serial port. Non-USB ports (the Pi's UARTs, Bluetooth COM ports on
+        Windows) are never probed: writing PING to them can upset whatever is attached."""
+        ports = sorted((p for p in list_ports.comports() if p.vid is not None),
+                       key=lambda p: p.device)
         nordic = [p for p in ports if p.vid == NORDIC_VID]
         segger = [p for p in ports if p.vid == SEGGER_VID or "jlink" in
                   (p.description or "").lower().replace("-", "")]
@@ -175,7 +192,7 @@ class NrfLink:
     def probe(port: str, tries: int = 3) -> bool:
         """True if something on `port` answers PING with PONG."""
         try:
-            with serial.Serial(port, BAUD, timeout=0.3) as s:
+            with _open_serial(port, timeout=0.3) as s:
                 s.reset_input_buffer()
                 for _ in range(tries):
                     s.write(b"PING\n")
@@ -195,7 +212,8 @@ class NrfLink:
         for p in cls.candidate_ports():
             ok = cls.probe(p.device)
             if verbose:
-                print(f"  {p.device:8} {p.description[:45]:45} {'<- Ripple nRF' if ok else ''}")
+                print(f"  {p.device:14} {(p.description or '')[:45]:45} "
+                      f"{p.vid or 0:04X}:{p.pid or 0:04X} {'<- Ripple nRF' if ok else ''}")
             if ok:
                 return p.device
         return None
@@ -218,15 +236,24 @@ class NrfLink:
 
     def send_raw(self, line: str):
         self._trace("->", line)
-        self.ser.write((line + "\n").encode("ascii"))
+        try:
+            self.ser.write((line + "\n").encode("ascii"))
+        except (serial.SerialException, OSError) as e:
+            self._trace("!!", f"serial write error: {e}")   # the reader notices a dead port
 
     def _reader(self):
         pending = b""
+        errors = 0
         while not self._stop:
             try:
                 pending += self.ser.read(256)
+                errors = 0
             except (serial.SerialException, OSError) as e:
                 self._trace("!!", f"serial error: {e}")
+                errors += 1
+                if errors >= LOST_AFTER_ERRORS:   # unplugged / USB reset: it won't come back
+                    self.lost = True
+                    return
                 time.sleep(0.5)
                 continue
             while b"\n" in pending:
@@ -334,12 +361,16 @@ def console(port: str, log_path: str = None):
 
 
 def list_serial_ports():
-    print("Serial ports (probing each with PING):")
+    print("USB serial ports (probing each with PING):")
     port = NrfLink.find_port(verbose=True)
     if not port:
         print("\nNo port answered PING. Is the DK running the Ripple firmware? One-cable build "
               "(ripple-usb-cdc): plug in J3. Two-cable build (ripple-usb): plug in the "
               "debugger port.")
+        if sys.platform != "win32":
+            print("Linux: if a port is listed but can't be opened, add yourself to the "
+                  "'dialout' group (sudo usermod -aG dialout $USER, then log out and in). "
+                  "If ModemManager is installed it may be holding the port; see README.")
     return port
 
 

@@ -1,0 +1,22 @@
+# Python packages for running the Ripple controller on Linux (Raspberry Pi OS).
+#
+# Install the system libraries first:
+#   sudo apt install python3-venv python3-numpy python3-scipy libportaudio2 bluez
+# then:
+#   python3 -m venv --system-site-packages ~/ripple-venv
+#   ~/ripple-venv/bin/pip install -r requirements-linux.txt
+#
+# Differences from requirements.txt (Windows):
+#   - bleak_winrt and pysetupdi are dropped: they only work on Windows.
+#     On Linux, bless talks to BlueZ over D-Bus and installs its own D-Bus
+#     library as a dependency.
+#   - argparse is dropped: it is part of the Python standard library.
+#   - numpy and scipy are listed, but with --system-site-packages pip uses the
+#     apt-installed copies instead of compiling them on the Pi.
+#   - sounddevice needs the libportaudio2 system package (installed above).
+
+numpy
+scipy
+sounddevice
+pyserial
+bless

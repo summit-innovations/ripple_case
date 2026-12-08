@@ -1,0 +1,11 @@
+# Settings for ripple@.service. Install as /etc/default/ripple, then
+#   sudo systemctl restart ripple@$USER
+#
+# RIPPLE_ARGS: command-line arguments for ripple_app.py (see: python ripple_app.py --help).
+# Leave empty to auto-detect everything. Examples:
+#   --nrf-port /dev/ripple-nrf           skip the PING probe of every USB serial port
+#   --in-device-id 3 --out-device-id 2   sound card numbers from: python ripple_app.py --list
+#                                        (numbers can change between boots: prefer auto-detect)
+#   --nrf-log /home/<user>/nrf.log       keep the raw nRF serial traffic (grows forever)
+#   --wng -3 --gain-shift 0              beamformer settings, as on the command line
+RIPPLE_ARGS=

@@ -1,0 +1,16 @@
+# Ripple on Raspberry Pi: stable names for the nRF5340 control port, and keep ModemManager
+# (if installed) from probing it with AT commands.
+#
+# Install:
+#   sudo cp 99-ripple.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+# then replug the DK. Use with: python ripple_app.py --nrf-port /dev/ripple-nrf
+# TAG+="systemd" creates the unit dev-ripple\x2dnrf.device, which starts/stops ripple@.service.
+
+# One-cable build (ripple-usb-cdc): CDC ACM port on the nRF's own USB (J3),
+# "nRF5340 USB Audio", VID 1915 PID 530A.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1915", ATTRS{idProduct}=="530a", SYMLINK+="ripple-nrf", TAG+="systemd", ENV{ID_MM_DEVICE_IGNORE}="1"
+
+# Two-cable build (ripple-usb): VCOM0 of the DK's J-Link debugger (J2), VID 1366.
+# VCOM0 is normally USB interface 00; check with: ls -l /dev/serial/by-id/
+SUBSYSTEM=="tty", ATTRS{idVendor}=="1366", ENV{ID_USB_INTERFACE_NUM}=="00", SYMLINK+="ripple-nrf", TAG+="systemd", ENV{ID_MM_DEVICE_IGNORE}="1"

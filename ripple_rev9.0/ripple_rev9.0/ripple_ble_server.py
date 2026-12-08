@@ -3,7 +3,17 @@ ripple_ble_server.py: the laptop's side of the phone link.
 
 Serves the same "Ripple Control" GATT service as the ESP32 (esp32-controller/src/ripple_ble.c,
 spec in app/ripple-app-CLAUDE.md), so the phone app works unchanged. Uses `bless`
-(pip install bless), which on Windows drives the WinRT GattServiceProvider.
+(pip install bless), which drives BlueZ over D-Bus on Linux / Raspberry Pi OS and the
+WinRT GattServiceProvider on Windows.
+
+Linux (BlueZ) notes:
+  * bluetoothd must be running and the adapter powered (`bluetoothctl show`). The
+    built-in Bluetooth of every Raspberry Pi with Bluetooth supports the peripheral role.
+  * bless renames the adapter to "Ripple" (its Alias), so the phone sees that name.
+  * The phone counts as connected while BlueZ reports a connected device AND it has
+    notifications on at least one of our characteristics; ready when it has Status,
+    Devices and Result. Checking "connected" too means a phone that vanishes without
+    unsubscribing (out of range, Bluetooth off) is noticed.
 
 Windows notes:
   * The adapter must support the BLE peripheral role (ble_peripheral_test.py checks).
@@ -14,15 +24,18 @@ Windows notes:
     by service UUID, so that's fine.
 """
 import asyncio
+import importlib
 import queue
 import sys
 import threading
+import time
 from dataclasses import dataclass
 
 from bless import BlessServer, GATTAttributePermissions, GATTCharacteristicProperties
 
 VERSION = 0x01
 NAME_MAX = 20
+BLUEZ_POLL_S = 0.5             # how often to ask BlueZ whether the phone is still connected
 
 
 def _uuid(x):
@@ -123,7 +136,10 @@ class RippleBleServer:
         self.server = None
         self._cmds: "queue.Queue[Command]" = queue.Queue()
         self._status = encode_status(Status())
-        self._fallback_connected = False          # non-Windows backends
+        self._fallback_connected = False          # other backends
+        self._bluez_checked_at = -1e9             # BlueZ "is a device connected" cache
+        self._bluez_connected_cache = None
+        self._bluez_warned = False
 
     async def start(self, timeout: float = 10.0):
         """Create the service and start advertising. Raises RuntimeError on failure."""
@@ -164,7 +180,16 @@ class RippleBleServer:
             if err:
                 raise RuntimeError(f"Advertising failed: {err[0]}")
         else:
-            await asyncio.wait_for(self.server.start(), timeout)
+            try:
+                await asyncio.wait_for(self.server.start(), timeout)
+            except asyncio.TimeoutError:
+                raise RuntimeError("BlueZ did not start advertising within "
+                                   f"{timeout:.0f} s.") from None
+            except Exception as e:                 # noqa: BLE001  (D-Bus / BlueZ errors)
+                raise RuntimeError(
+                    f"{e}. Is bluetoothd running and the adapter on? Try: "
+                    "sudo systemctl start bluetooth; sudo rfkill unblock bluetooth; "
+                    "bluetoothctl power on") from e
         self.log(f"BLE: advertising Ripple Control service {SERVICE_UUID}")
 
     async def stop(self):
@@ -193,7 +218,8 @@ class RippleBleServer:
         """Names of the characteristics the phone has notifications on.
 
         WinRT: read each characteristic's SubscribedClients directly (bless only remembers
-        the last one that changed). Other OSes: bless's is_connected() for all of them.
+        the last one that changed). BlueZ: bless's list of subscribed characteristics,
+        but only while BlueZ says a device is connected. Other backends: is_connected().
         """
         if self.server is None:
             return set()
@@ -205,11 +231,61 @@ class RippleBleServer:
                 if clients is not None and len(list(clients)) > 0:
                     subs.add(name)
             return subs
+        bluez_subs = getattr(getattr(self.server, "app", None), "subscribed_characteristics", None)
+        if bluez_subs is not None:
+            if not bluez_subs:
+                return set()
+            connected, fresh = await self._bluez_connected()
+            if connected is False:
+                if fresh:
+                    # The phone left without StopNotify (link loss). Forget its stale
+                    # subscriptions so they don't count again when it comes back.
+                    bluez_subs.clear()
+                return set()
+            uuids = {str(u).lower() for u in bluez_subs}
+            return {name for name, uuid in NOTIFY_CHARS.items() if uuid in uuids}
         try:
             self._fallback_connected = await self.server.is_connected()
         except Exception:                          # noqa: BLE001
             pass
         return set(NOTIFY_CHARS) if self._fallback_connected else set()
+
+    async def _bluez_connected(self):
+        """(connected, fresh): is any device connected to our adapter, per BlueZ?
+
+        Asks bluetoothd (ObjectManager.GetManagedObjects) at most every
+        BLUEZ_POLL_S; in between the last answer is reused (fresh=False).
+        connected is None if BlueZ couldn't be asked (then trust the subscriptions).
+        """
+        now = time.monotonic()
+        if now - self._bluez_checked_at < BLUEZ_POLL_S:
+            return self._bluez_connected_cache, False
+        self._bluez_checked_at = now
+        bus = getattr(self.server, "bus", None)
+        adapter_path = getattr(getattr(self.server, "adapter", None), "path", "")
+        result = None
+        if bus is not None:
+            try:
+                # Use the D-Bus library bless itself uses (dbus_next or dbus_fast)
+                dbus = importlib.import_module(type(bus).__module__.split(".")[0])
+                reply = await bus.call(dbus.Message(
+                    destination="org.bluez", path="/", member="GetManagedObjects",
+                    interface="org.freedesktop.DBus.ObjectManager"))
+                if reply.message_type == dbus.MessageType.METHOD_RETURN:
+                    result = False
+                    for path, ifaces in reply.body[0].items():
+                        dev = ifaces.get("org.bluez.Device1")
+                        if (dev is not None and path.startswith(adapter_path + "/")
+                                and "Connected" in dev and dev["Connected"].value):
+                            result = True
+                            break
+            except Exception as e:                 # noqa: BLE001
+                if not self._bluez_warned:
+                    self._bluez_warned = True
+                    self.log(f"BLE: can't ask BlueZ for connected devices ({e}); "
+                             "using subscriptions only")
+        self._bluez_connected_cache = result
+        return result, True
 
     def take_command(self):
         try:

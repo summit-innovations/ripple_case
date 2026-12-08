@@ -3,20 +3,24 @@ Ripple demo: miniDSP UMA-8 (RAW firmware) -> Python beamformer -> nRF5340 (USB a
 -> Bluetooth LE Audio -> earbuds / hearing aids.
 
 The nRF5340 runs the Ripple build of Nordic's nRF Audio app with
-CONFIG_AUDIO_SOURCE_USB=y, so Windows sees it as a 48 kHz, 16-bit stereo sound card.
-This script plays the beam into that sound card instead of Bluetooth headphones.
+CONFIG_AUDIO_SOURCE_USB=y, so the host (Raspberry Pi / Linux, or Windows) sees it as a
+48 kHz, 16-bit stereo sound card. This script plays the beam into that sound card.
 
 Typical use:
     python ripple_beamformer_nrf.py --list
     python ripple_beamformer_nrf.py --calibrate 20                      # once per array
     python ripple_beamformer_nrf.py --pattern                           # check the design
-    python ripple_beamformer_nrf.py --nrf-port COM7 --scan 10          # find hearing devices
-    python ripple_beamformer_nrf.py --nrf-port COM7 --connect C0:11:22:33:44:5F 1
+    python ripple_beamformer_nrf.py --nrf-port /dev/ttyACM0 --scan 10  # find hearing devices
+    python ripple_beamformer_nrf.py --nrf-port /dev/ttyACM0 --connect C0:11:22:33:44:5F 1
     python ripple_beamformer_nrf.py                                     # nRF already streaming
 
---nrf-port is a 3.3 V USB-serial adapter on the DK's P1.10 (nRF TX) / P1.11 (nRF RX),
-speaking the text protocol in firmware/ripple-control-protocol.md. It's optional: the
-ESP32 + phone app can do the connecting instead.
+--nrf-port is the nRF's Ripple control serial port (Linux /dev/ttyACM*, Windows COMx;
+`python nrf_link.py` finds it), speaking the text protocol in
+firmware/ripple-control-protocol.md. It's optional: ripple_app.py normally does the
+connecting.
+
+The UMA-8 input is auto-detected (8 input channels; the ALSA hw device on Linux, the WASAPI
+device on Windows). Pass --in-device-id if --list shows more than one candidate.
 
 Beamformer (rev 2026-12-07)
 ---------------------------
@@ -49,7 +53,11 @@ IN_CHANNELS = 8               # UMA-8 RAW mode: 7 MEMS mics + 1 spare PDM input
 OUT_CHANNELS = 2              # nRF USB audio is stereo; same mono beam on L and R
 BLOCK_SIZE = 256              # hop size (samples per audio callback)
 DTYPE = "float32"
-NRF_NAME = "headphones (nrf5340"  # the nRF output that feeds LE Audio (not "Headset")
+LATENCY = "low"               # PortAudio latency; try 0.02 (seconds) if a Pi reports xruns
+IS_WINDOWS = sys.platform == "win32"
+NRF_NAME = "headphones (nrf5340"  # Windows: the nRF output that feeds LE Audio (not "Headset")
+NRF_LINUX_NAME = "nrf5340"        # Linux/ALSA: "nRF5340 USB Audio: USB Audio (hw:N,M)"
+UMA8_NAMES = ("uma", "minidsp", "micarray", "mic array")   # auto-detect the UMA-8 by name
 
 # --- UMA-8 array geometry ---------------------------------------------------
 # 1 centre mic + 6 mics on a 43 mm ring (hexagon), looking down from the top.
@@ -90,7 +98,7 @@ LIMITER_RELEASE_MS = 150.0
 
 # --- Clock-drift buffer (UMA-8 and nRF are two USB devices with two clocks) ---
 FIFO_TARGET_MS = 30.0                # how much beam audio to keep queued for the nRF
-                                     # (Windows delivers audio in bursts; the fill swings
+                                     # (the OS delivers audio in bursts; the fill swings
                                      # +-15 ms around its average, so 20 ms ran dry)
 FIFO_TOLERANCE_MS = 4.0              # start correcting once the averaged fill is this far off
 FIFO_SMOOTHING_S = 1.0               # corrections act on the fill averaged over ~this long
@@ -373,7 +381,7 @@ class DriftFifo:
     or less than it was asked for and stretches it to fit with linear
     interpolation: a ~0.2% pitch change for one block, which is inaudible.
 
-    The fill seen by one read is noisy: Windows hands audio over in bursts, so it
+    The fill seen by one read is noisy: the OS hands audio over in bursts, so it
     swings by 10-15 ms whatever the clocks do. Corrections therefore act on the fill
     averaged over ~1 s (measured mid-read, so the output block size doesn't bias it),
     and are spaced out to at most max_ppm. Reacting to the raw fill instead trimmed
@@ -518,18 +526,64 @@ def show_levels(in_device_id):
         print("\nStopped.")
 
 
+def _is_alsa_hw(dev) -> bool:
+    """Linux: a raw ALSA hardware device ("... (hw:2,0)"), not default/pulse/pipewire/dmix.
+    Only hw devices pass the UMA-8's 8 channels through untouched."""
+    return "(hw:" in dev["name"]
+
+
 def find_nrf_output(in_device_id):
-    """Find the nRF5340's USB sound card, preferring the input device's host API."""
-    try:
-        in_api = sd.query_devices(in_device_id, kind="input")["hostapi"]
-    except Exception:
-        in_api = None
-    matches = [i for i, d in enumerate(sd.query_devices())
-               if NRF_NAME in d["name"].lower() and d["max_output_channels"] >= OUT_CHANNELS]
-    if not matches:
-        return None
-    same_api = [i for i in matches if sd.query_devices(i)["hostapi"] == in_api]
-    return (same_api or matches)[0]
+    """Find the nRF5340's USB sound card output that feeds LE Audio.
+
+    The firmware registers two USB audio functions on the one device: "headset" (in + out)
+    and "headphones" (out only). The gateway build streams from the headphones one.
+    Windows names it "Headphones (nRF5340 USB Audio)". Linux (ALSA) names both
+    "nRF5340 USB Audio: USB Audio (hw:N,M)", so there the output-only one is picked.
+    """
+    devices = sd.query_devices()
+    if IS_WINDOWS:
+        matches = [i for i, d in enumerate(devices)
+                   if NRF_NAME in d["name"].lower() and d["max_output_channels"] >= OUT_CHANNELS]
+        try:
+            in_api = sd.query_devices(in_device_id, kind="input")["hostapi"]
+        except Exception:
+            in_api = None
+        same_api = [i for i in matches if devices[i]["hostapi"] == in_api]
+        return (same_api or matches or [None])[0]
+
+    matches = [i for i, d in enumerate(devices)
+               if NRF_LINUX_NAME in d["name"].lower() and _is_alsa_hw(d)
+               and d["max_output_channels"] >= OUT_CHANNELS]
+    out_only = [i for i in matches if devices[i]["max_input_channels"] == 0]
+    return (out_only or matches or [None])[0]
+
+
+def find_uma8_input():
+    """Find the UMA-8 (8 input channels). Windows: the WASAPI device; Linux: the ALSA hw
+    device. None if there's no unambiguous candidate (then pass --in-device-id)."""
+    devices = sd.query_devices()
+    apis = sd.query_hostapis()
+
+    def usable(d):
+        if d["max_input_channels"] < IN_CHANNELS or NRF_LINUX_NAME in d["name"].lower():
+            return False
+        if IS_WINDOWS:
+            return "wasapi" in apis[d["hostapi"]]["name"].lower()
+        return _is_alsa_hw(d)
+
+    cands = [i for i, d in enumerate(devices) if usable(d)]
+    named = [i for i in cands if any(k in devices[i]["name"].lower() for k in UMA8_NAMES)]
+    if len(named) == 1:
+        return named[0]
+    if not named and len(cands) == 1:
+        return cands[0]
+    return None
+
+
+def resolve_input(value):
+    """--in-device-id if given, else the auto-detected UMA-8 (None if not found)."""
+    dev = device_arg(value)
+    return find_uma8_input() if dev is None else dev
 
 
 # --- nRF5340 control over serial (optional) ---------------------------------------
@@ -617,13 +671,16 @@ def run_scan(link, seconds):
 # --- Main --------------------------------------------------------------------------
 def main(args):
     global beamformer
-    in_device_id = device_arg(args.in_device_id)
+    in_device_id = resolve_input(args.in_device_id)
     out_device_id = device_arg(args.out_device_id)
+    if in_device_id is None:
+        print("\nCould not auto-detect the UMA-8. Run --list and pass --in-device-id.")
+        return
 
     if out_device_id is None:
         out_device_id = find_nrf_output(in_device_id)
         if out_device_id is None:
-            print(f"\nNo output device with '{NRF_NAME}' in its name. Is the nRF's own USB "
+            print("\nNo nRF5340 USB audio output found. Is the nRF's own USB "
                   "port (not the debugger port) plugged in and running USB-audio firmware?"
                   "\nRun --list and pass --out-device-id.")
             return
@@ -673,7 +730,7 @@ def main(args):
         if args.duplex:
             with sd.Stream(device=(in_device_id, out_device_id), samplerate=SAMPLE_RATE,
                            blocksize=BLOCK_SIZE, channels=(IN_CHANNELS, OUT_CHANNELS),
-                           dtype=DTYPE, latency="low", callback=duplex_callback):
+                           dtype=DTYPE, latency=LATENCY, callback=duplex_callback):
                 while True:
                     sd.sleep(1000)
         else:
@@ -681,9 +738,9 @@ def main(args):
             in_cb, out_cb = make_split_callbacks(fifo)
             with sd.InputStream(device=in_device_id, samplerate=SAMPLE_RATE,
                                 blocksize=BLOCK_SIZE, channels=IN_CHANNELS, dtype=DTYPE,
-                                latency="low", callback=in_cb), \
+                                latency=LATENCY, callback=in_cb), \
                  sd.OutputStream(device=out_device_id, samplerate=SAMPLE_RATE,
-                                 channels=OUT_CHANNELS, dtype=DTYPE, latency="low",
+                                 channels=OUT_CHANNELS, dtype=DTYPE, latency=LATENCY,
                                  callback=out_cb):
                 while True:
                     sd.sleep(1000)
@@ -721,7 +778,7 @@ if __name__ == "__main__":
     p.add_argument("--list", action="store_true", help="list audio devices and exit")
     p.add_argument("--in-device-id", help="UMA-8 input device number or name")
     p.add_argument("--out-device-id",
-                   help=f"output device number or name (default: first device named '{NRF_NAME}')")
+                   help="output device number or name (default: the nRF5340 headphones output)")
     p.add_argument("--method", choices=["superdirective", "das", "omni"], default="superdirective",
                    help="beamformer design (default: superdirective); omni = centre mic "
                         "only, for A/B listening through the same chain")
@@ -739,7 +796,7 @@ if __name__ == "__main__":
     p.add_argument("--duplex", action="store_true",
                    help="old single-stream path (no drift handling); for testing only")
     p.add_argument("--verbose", action="store_true", help="show FIFO fill and drift corrections")
-    p.add_argument("--nrf-port", help="serial port of the nRF control UART, e.g. COM7")
+    p.add_argument("--nrf-port", help="serial port of the nRF control link, e.g. /dev/ttyACM0")
     p.add_argument("--scan", type=int, metavar="SEC",
                    help="with --nrf-port: scan for LE Audio devices, print them and exit")
     p.add_argument("--connect", nargs=2, metavar=("ADDR", "TYPE"),
@@ -763,11 +820,11 @@ if __name__ == "__main__":
         sys.exit()
 
     if args.levels:
-        show_levels(device_arg(args.in_device_id))
+        show_levels(resolve_input(args.in_device_id))
         sys.exit()
 
     if args.calibrate:
-        calibrate(device_arg(args.in_device_id), args.calibrate)
+        calibrate(resolve_input(args.in_device_id), args.calibrate)
         sys.exit()
 
     main(args)

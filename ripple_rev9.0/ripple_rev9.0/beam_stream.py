@@ -5,7 +5,7 @@ The DSP (array geometry, superdirective FIR design, overlap-save beamformer, lim
 drift FIFO) lives in ripple_beamformer_nrf.py. What this adds is that streaming doesn't
 block:
 
-    beam = BeamStream(in_device=22, out_device=None)   # None = find "Headphones (nRF5340"
+    beam = BeamStream(in_device=22, out_device=None)   # None = auto-detect the nRF5340 output
     beam.check()        # validate the sound cards once, at startup
     beam.start()        # opens the UMA-8 input and nRF output streams, returns at once
     ...
@@ -15,9 +15,9 @@ The audio runs on sounddevice's own threads; the state machine only calls start(
 
 health() (printed with --verbose and at stop) also reports problems that quietly ruin a
 beam: input overflows (dropped mic audio), output limiting, and mic channels that are
-silent or identical (wrong Windows channel format on the UMA-8).
+silent or identical (wrong channel format on the UMA-8).
 
-When a stream dies on its own (device reset by Windows, USB glitch), dead_stream() says
+When a stream dies on its own (device reset by the OS, USB glitch), dead_stream() says
 which one and why, and restart() reopens both so the LE Audio link can stay up.
 Exceptions inside the audio callbacks are caught and counted instead of killing the
 stream; the first traceback of each kind is kept and printed at stop().
@@ -62,7 +62,7 @@ class _InputMonitor:
         same = [i for i in range(1, len(e)) if self.diff[i] < 1e-6 * max(e[i], 1e-30)]
         if same:
             out.append(f"mic(s) {same} identical to the centre mic (check the UMA-8's "
-                       "Windows format: 8 channels, 48 kHz)")
+                       "channel format: 8 channels, 48 kHz)")
         if ref > 0 and not silent:
             lv = 10 * np.log10(e / ref)
             if lv.max() - lv.min() > 6:
@@ -115,31 +115,52 @@ class BeamStream:
         self.restarts = 0                  # restart() calls since the last start()
 
     # ------------------------------------------------------------------ setup --
+    @staticmethod
+    def _busy_hint(e) -> str:
+        """Linux: a sound server (PipeWire/PulseAudio) holding the card is the usual cause."""
+        msg = str(e).lower()
+        if not rb.IS_WINDOWS and ("busy" in msg or "unavailable" in msg):
+            return (" The card is in use by another program, usually PipeWire on Raspberry Pi "
+                    "OS Desktop: see README (Raspberry Pi) or use Raspberry Pi OS Lite.")
+        return ""
+
     def check(self):
         """Find and validate both sound cards. Raises BeamStreamError with a hint."""
+        if self.in_device is None:
+            self.in_device = rb.find_uma8_input()
+            if self.in_device is None:
+                raise BeamStreamError(
+                    "Could not auto-detect the UMA-8 (8-channel input). Is it plugged in and "
+                    "running the RAW firmware? Pass --in-device-id (see --list).")
         if self.out_device is None:
             self.out_device = rb.find_nrf_output(self.in_device)
             if self.out_device is None:
                 raise BeamStreamError(
-                    f"No output named '{rb.NRF_NAME}'. Plug in the nRF5340 DK's J3 (nRF USB) "
+                    "No nRF5340 USB audio output found. Plug in the nRF5340 DK's J3 (nRF USB) "
                     "port, or pass --out-device-id (see --list).")
         try:
             sd.check_input_settings(device=self.in_device, channels=rb.IN_CHANNELS,
                                     dtype=rb.DTYPE, samplerate=rb.SAMPLE_RATE)
         except Exception as e:
-            raise BeamStreamError(f"UMA-8 input: {e}. Is it running the RAW firmware?") from e
+            raise BeamStreamError(f"UMA-8 input: {e}. Is it running the RAW firmware?"
+                                  + self._busy_hint(e)) from e
         try:
             sd.check_output_settings(device=self.out_device, channels=rb.OUT_CHANNELS,
                                      dtype=rb.DTYPE, samplerate=rb.SAMPLE_RATE)
         except Exception as e:
-            raise BeamStreamError(f"nRF output: {e}. It accepts only 48 kHz stereo.") from e
+            raise BeamStreamError(f"nRF output: {e}. It accepts only 48 kHz stereo."
+                                  + self._busy_hint(e)) from e
         in_info = sd.query_devices(self.in_device, 'input')
         api = sd.query_hostapis(in_info["hostapi"])["name"]
         self.log(f"Audio: in = {in_info['name']} ({api}), "
                  f"out = {sd.query_devices(self.out_device)['name']}")
-        if "wasapi" not in api.lower():
+        if rb.IS_WINDOWS and "wasapi" not in api.lower():
             self.log("Audio: warning: the UMA-8 is not opened through WASAPI. MME/DirectSound "
                      "can remix its 8 channels; pass the WASAPI device number (see --list).")
+        if not rb.IS_WINDOWS and "(hw:" not in in_info["name"]:
+            self.log("Audio: warning: the UMA-8 is not opened as a raw ALSA (hw:) device. "
+                     "default/pulse/pipewire can remix its 8 channels; pass the hw device "
+                     "number (see --list).")
         cal = "calibrated" if np.any(self.mic_gains != 1.0) else "NOT calibrated (--calibrate)"
         self.log(f"Audio: {self.method}, {rb.FIR_TAPS}-tap FIRs, WNG floor {self.wng_min_db:g} dB, "
                  f"mic gains {cal}")
@@ -226,11 +247,11 @@ class BeamStream:
         try:
             self._in = sd.InputStream(device=self.in_device, samplerate=rb.SAMPLE_RATE,
                                       blocksize=rb.BLOCK_SIZE, channels=rb.IN_CHANNELS,
-                                      dtype=rb.DTYPE, latency="low", callback=in_cb,
+                                      dtype=rb.DTYPE, latency=rb.LATENCY, callback=in_cb,
                                       finished_callback=self._on_finished(self.IN_NAME))
             self._out = sd.OutputStream(device=self.out_device, samplerate=rb.SAMPLE_RATE,
                                         channels=rb.OUT_CHANNELS, dtype=rb.DTYPE,
-                                        latency="low", callback=out_cb,
+                                        latency=rb.LATENCY, callback=out_cb,
                                         finished_callback=self._on_finished(self.OUT_NAME))
             self.fifo, self.limiter, self.monitor, self.errors = fifo, limiter, monitor, errors
             self._out.start()          # output first: it plays silence until the FIFO fills

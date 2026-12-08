@@ -1,9 +1,10 @@
 """
-ble_peripheral_test.py: can this laptop act as the Ripple Case for the phone app?
+ble_peripheral_test.py: can this computer (Raspberry Pi or laptop) act as the Ripple Case?
 
     python ripple_app.py --test-ble        (or: python ble_peripheral_test.py)
 
-1. Checks the Bluetooth adapter supports the BLE peripheral role (Windows).
+1. Checks the Bluetooth adapter: present and powered (Linux, via bluetoothctl), or
+   supports the BLE peripheral role (Windows).
 2. Advertises the real Ripple Control service (same code as ripple_app.py).
 3. Acts as a FAKE Ripple Case, with no nRF or audio needed: START_SCAN reports two
    made-up hearing devices, CONNECT goes connecting -> connected -> streaming,
@@ -15,6 +16,7 @@ ble_peripheral_test.py: can this laptop act as the Ripple Case for the phone app
 Use the Ripple app, or nRF Connect (filter by service 35d50001-...) to poke at it.
 """
 import asyncio
+import subprocess
 import sys
 import time
 
@@ -30,7 +32,31 @@ def log(msg):
     print(f"{time.strftime('%H:%M:%S')}  {msg}", flush=True)
 
 
+def check_adapter_linux() -> bool:
+    """BlueZ: is there an adapter, and is it powered? Uses bluetoothctl."""
+    try:
+        out = subprocess.run(["bluetoothctl", "show"], capture_output=True, text=True,
+                             timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"Could not run bluetoothctl ({e}); trying anyway. (sudo apt install bluez)")
+        return True
+    if "Controller" not in out:
+        log("No Bluetooth adapter found. Is bluetoothd running? "
+            "(sudo systemctl enable --now bluetooth)")
+        return False
+    first = out.splitlines()[0]
+    powered = "Powered: yes" in out
+    log(f"Adapter {first.split()[1] if len(first.split()) > 1 else '?'}: "
+        f"powered {'yes' if powered else 'NO'}")
+    if not powered:
+        log("Turn it on: sudo rfkill unblock bluetooth; bluetoothctl power on")
+        return False
+    return True
+
+
 async def check_adapter() -> bool:
+    if sys.platform.startswith("linux"):
+        return check_adapter_linux()
     if sys.platform != "win32":
         log(f"Adapter check skipped on {sys.platform}")
         return True

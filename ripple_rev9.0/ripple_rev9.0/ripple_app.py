@@ -1,15 +1,15 @@
 """
-ripple_app.py: laptop "master controller" for the Ripple demo.
+ripple_app.py: Raspberry Pi (or laptop) "master controller" for the Ripple demo.
 
-Takes over the ESP32's job (esp32-controller/src/app.c) on the laptop:
+Takes over the ESP32's job (esp32-controller/src/app.c) on the Pi:
 
-    Phone app ──BLE GATT──▶ laptop (this) ──USB serial (VCOM0)──▶ nRF5340 DK ──LE Audio──▶ aid
-                            laptop: UMA-8 ─▶ beamformer ─▶ nRF USB audio (J3)
+    Phone app ──BLE GATT──▶ Pi (this) ──USB serial (ttyACM)──▶ nRF5340 DK ──LE Audio──▶ aid
+                        Pi: UMA-8 ─▶ beamformer ─▶ nRF USB audio (J3)
 
-    python ripple_app.py                     # run (auto-detects the nRF's COM port)
-    python ripple_app.py --list-ports        # which COM port is the nRF?
+    python ripple_app.py                     # run (auto-detects the nRF's serial port)
+    python ripple_app.py --list-ports        # which serial port (/dev/ttyACM*) is the nRF?
     python ripple_app.py --nrf-console       # type SCAN/CONNECT by hand (debugging)
-    python ripple_app.py --test-ble          # can this laptop be a BLE peripheral?
+    python ripple_app.py --test-ble          # can this Pi be a BLE peripheral?
     python ripple_app.py --list              # audio devices
     python ripple_app.py --calibrate 20      # once per array: match the 7 mic levels
     python ripple_app.py --levels            # live per-channel levels (wiring check)
@@ -22,7 +22,7 @@ States (Mealy actions happen on the arrows, Moore actions in the second match):
               └───────────────────────────────────────────────────────────────┘
 
 Earbud / hearing-aid pairs: each ear advertises with its own address. The phone gets one
-entry per name; the laptop remembers the other ear as its partner and sends both addresses
+entry per name; the Pi remembers the other ear as its partner and sends both addresses
 in CONNECT, so the nRF connects both ears itself instead of relying on coordinated-set
 discovery (CSIP), which sometimes fails. Only fixed addresses (public or random static) are
 grouped; a device seen only under a changing private address (RPA) is shown at the end of
@@ -219,7 +219,7 @@ class RippleApp:
         self.held_private.clear()
 
     def stop_stream(self):
-        """nRF first (ends LE Audio), then the laptop audio. Same order as the ESP32."""
+        """nRF first (ends LE Audio), then the Pi audio. Same order as the ESP32."""
         code = self.nrf.disconnect()
         self.beam.stop()
         self.set_status_local(nl.LS_IDLE)          # the nRF's STATE line confirms it
@@ -375,7 +375,7 @@ class RippleApp:
                     log("Hearing device disconnected")
                     self.state = AppStates.POLL_DEVICES
                 elif not self.beam.running:
-                    # A sound card stream stopped (often Windows resetting the nRF USB
+                    # A sound card stream stopped (often the OS resetting the nRF USB
                     # device). Reopen the audio first; the LE Audio link is still up.
                     log(f"Audio stream died ({self.beam.dead_stream() or 'unknown'})")
                     try:
@@ -425,13 +425,17 @@ class RippleApp:
 
     async def run(self):
         try:
-            while True:
+            while not self.nrf.lost:
                 await self.tick()
                 await asyncio.sleep(TICK_S)
+            log(f"nRF: serial port {self.nrf.port} is gone (unplugged or USB reset)")
         finally:
-            # Leave nothing streaming behind
-            if self.state in (AppStates.DEVICE_CONNECTING, AppStates.STREAM):
-                self.nrf.disconnect()
+            # Leave nothing streaming behind (the port may already be gone)
+            if self.state in (AppStates.DEVICE_CONNECTING, AppStates.STREAM) and not self.nrf.lost:
+                try:
+                    self.nrf.disconnect()
+                except Exception as e:             # noqa: BLE001
+                    log(f"nRF: DISCONNECT on exit failed: {e}")
             self.beam.stop()
 
 
@@ -444,7 +448,7 @@ async def run_app(args):
         port = nl.NrfLink.find_port()
         if port is None:
             sys.exit("\nNo serial port answered PING. Is the DK running the Ripple firmware "
-                     "(ripple-usb.conf + ripple-usb.overlay)? Try --list-ports.")
+                     "(ripple-usb-cdc or ripple-usb build)? Try --list-ports.")
     nrf = nl.NrfLink(port, log_path=args.nrf_log)
     if not nrf.ping():
         sys.exit(f"{port} did not answer PING.")
@@ -471,6 +475,8 @@ async def run_app(args):
     finally:
         await ble.stop()
         nrf.close()
+    if nrf.lost:
+        sys.exit(1)        # non-zero, so systemd (Restart=always) starts it again
 
 
 def main():
@@ -483,7 +489,7 @@ def main():
     tools.add_argument("--nrf-console", action="store_true",
                        help="type nRF commands by hand, with timestamps and diagnosis")
     tools.add_argument("--test-ble", action="store_true",
-                       help="check this laptop can be a BLE peripheral; fake Ripple Case")
+                       help="check this computer can be a BLE peripheral; fake Ripple Case")
     tools.add_argument("--calibrate", type=float, metavar="SEC",
                        help="record SEC s of steady room sound, save per-mic gain trims "
                             "(uma8_mic_gains.json, used automatically afterwards)")
@@ -491,10 +497,10 @@ def main():
                        help="live per-channel input levels; tap each mic to check the mapping")
     tools.add_argument("--pattern", action="store_true",
                        help="print the beam pattern for --method / --wng")
-    p.add_argument("--nrf-port", help="nRF control serial port, e.g. COM7 (default: auto)")
+    p.add_argument("--nrf-port", help="nRF control serial port, e.g. /dev/ttyACM0 (default: auto)")
     p.add_argument("--nrf-log", metavar="FILE", help="append all nRF UART traffic to FILE")
-    p.add_argument("--in-device-id", help="UMA-8 input device number or name")
-    p.add_argument("--out-device-id", help="nRF output device (default: 'Headphones (nRF5340')")
+    p.add_argument("--in-device-id", help="UMA-8 input device number or name (default: auto-detect)")
+    p.add_argument("--out-device-id", help="nRF output device (default: auto-detect)")
     p.add_argument("--method", choices=["superdirective", "das", "omni"], default="superdirective",
                    help="beam design (default superdirective); omni = centre mic only, "
                         "for A/B listening through the same LE Audio chain")
@@ -516,10 +522,14 @@ def main():
         import ripple_beamformer_nrf as rb
         if args.wng is not None:
             rb.WNG_MIN_DB = args.wng
-        if args.calibrate:
-            rb.calibrate(rb.device_arg(args.in_device_id), args.calibrate)
-        elif args.levels:
-            rb.show_levels(rb.device_arg(args.in_device_id))
+        if args.calibrate or args.levels:
+            dev = rb.resolve_input(args.in_device_id)
+            if dev is None:
+                sys.exit("Could not auto-detect the UMA-8. Run --list and pass --in-device-id.")
+            if args.calibrate:
+                rb.calibrate(dev, args.calibrate)
+            else:
+                rb.show_levels(dev)
         else:
             rb.print_beampattern(args.method)
         return
